@@ -546,6 +546,8 @@ key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void
     UniCharCount count = 0;
     CGEventKeyboardGetUnicodeString(event, 4, &count, uc);
     CGKeyCode code = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    if (macos_hotkey_is_registered(code, CGEventGetFlags(event)))
+        return event; /* the hotkey itself closes the grid */
     int key = 0;
     switch (code) {
     case 36: case 76: key = '\r'; break;
