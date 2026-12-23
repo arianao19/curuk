@@ -17,8 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #endif
+#include <time.h>
 #include <unistd.h>
 
 #ifdef _WIN32
@@ -522,6 +526,42 @@ test_ipc_parse(void)
     assert(ipc_parse_command("scroll 1 -3", &cmd) && cmd.type == IPC_CMD_SCROLL);
     assert(cmd.a == 1 && cmd.b == -3);
 }
+
+#ifndef _WIN32
+/* The command can arrive after the connection was accepted; it must not wait
+   for the next client, and a client that says nothing must not hold the grid. */
+static void
+test_ipc_late_command(void)
+{
+    char runtime[] = "/tmp/curuk-core-ipc-XXXXXX";
+    assert(mkdtemp(runtime) != NULL);
+    assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    reset();
+    assert(ipc_server_start());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+    int silent = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(silent >= 0 && connect(silent, (struct sockaddr *)&addr, sizeof addr) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) _exit(1);
+        nanosleep(&(struct timespec){ 0, 300000000 }, NULL); /* past the silent client */
+        _exit(write(fd, "panel\n", 6) == 6 ? 0 : 1);
+    }
+    nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+    ipc_dispatch(); /* the silent client: gives up */
+    ipc_dispatch(); /* accepted before its command was written */
+    assert(panel_visible());
+    int status = 1;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+    panel_close();
+    close(silent);
+    ipc_server_stop();
+    assert(rmdir(runtime) == 0);
+}
+#endif
 
 static void
 test_ipc_liveness(void)
@@ -1545,6 +1585,9 @@ main(void)
     test_settings_save();
     test_ipc_parse();
     test_ipc_liveness();
+#ifndef _WIN32
+    test_ipc_late_command();
+#endif
     test_labels();
     test_two_step_and_case();
     test_partition();

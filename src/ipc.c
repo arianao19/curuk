@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,6 @@
 
 static char s_path[sizeof ((struct sockaddr_un){0}).sun_path];
 static int  s_server_fd = -1;
-static int  s_client_fd = -1;  /* currently accepted client */
 
 static bool
 fd_set_flags(int fd, bool cloexec, bool nonblock)
@@ -215,7 +215,6 @@ ipc_server_start(void)
 void
 ipc_server_stop(void)
 {
-    if (s_client_fd >= 0) { close(s_client_fd); s_client_fd = -1; }
     if (s_server_fd >= 0) { close(s_server_fd); s_server_fd = -1; }
     unlink(ipc_endpoint());
 }
@@ -229,62 +228,37 @@ ipc_server_fd(void)
 void
 ipc_dispatch(void)
 {
-    /* Accept new connection if needed */
-    if (s_client_fd < 0) {
-        s_client_fd = accept(s_server_fd, NULL, NULL);
-        if (s_client_fd < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                LOG_WARN("accept: %s", strerror(errno));
-            return;
-        }
-        if (!fd_set_flags(s_client_fd, true, false)) {
-            LOG_WARN("fcntl(client): %s", strerror(errno));
-            close(s_client_fd);
-            s_client_fd = -1;
-            return;
-        }
-    }
-
-    /* Read one line — sized to match client send limit (4096 + newline + NUL) */
-    static char buf[4098];
-    static int  buf_len = 0;
-
-    ssize_t n = read(s_client_fd, buf + buf_len,
-                     sizeof(buf) - (size_t)buf_len - 1);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return;
-        close(s_client_fd);
-        s_client_fd = -1;
-        buf_len = 0;
+    int fd = accept(s_server_fd, NULL, NULL);
+    if (fd < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            LOG_WARN("accept: %s", strerror(errno));
         return;
     }
-    if (n == 0) {
-        close(s_client_fd);
-        s_client_fd = -1;
-        buf_len = 0;
-        return;
-    }
-    buf_len += (int)n;
-    buf[buf_len] = '\0';
+    /* The command often arrives just after the connection, and event loops only
+       watch the listening socket, so read it here and now. The timeout keeps a
+       client that says nothing from holding up the grid. */
+    char buf[4098]; /* the client's limit: 4096 + newline, and a NUL */
+    size_t len = 0;
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    if (!fd_set_flags(fd, true, true))
+        LOG_WARN("fcntl(client): %s", strerror(errno));
+    else
+        while (len < sizeof buf - 1 && poll(&ready, 1, 200) > 0) {
+            ssize_t n = read(fd, buf + len, sizeof buf - 1 - len);
+            if (n <= 0)
+                break;
+            len += (size_t)n;
+        }
+    close(fd);
+    buf[len] = '\0';
 
-    /* Process all complete lines */
     char *start = buf;
-    char *nl;
-    while ((nl = memchr(start, '\n', (size_t)(buf + buf_len - start)))) {
+    for (char *nl; (nl = strchr(start, '\n')); start = nl + 1) {
         *nl = '\0';
-        /* strip \r if present */
         if (nl > start && nl[-1] == '\r')
             nl[-1] = '\0';
         ipc_dispatch_command(start);
-        start = nl + 1;
     }
-
-    /* Shift remaining partial line to front */
-    int remaining = (int)(buf + buf_len - start);
-    if (remaining > 0 && start != buf)
-        memmove(buf, start, (size_t)remaining);
-    buf_len = remaining;
 }
 
 /* ── client ───────────────────────────────────────────────────────────────── */
