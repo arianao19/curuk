@@ -92,7 +92,7 @@ Default config locations:
 - macOS: `~/Library/Application Support/curuk/curuk.toml`
 - Windows: `%APPDATA%\Curuk\curuk.toml`
 
-Options: `[keybindings] open` (default `"alt+;"`), `[general] scroll_step` (1-64, default 3), `[general] excluded_apps`, `[general] tray` and `[general] notify` (`true`/`false`, default `true`). Old keybinding, saved-action and marks settings are ignored.
+Options: `[keybindings] open` (default `"alt+;"`), `[general] scroll_step` (1-64, default 3), `[general] excluded_apps`, `[general] tray` and `[general] notify` (`true`/`false`, default `true`). `open` is one key after any of `ctrl`, `alt` (`option`), `shift` and `super` (`cmd`, `win`); an unknown name is refused. The key is a character, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace` or an arrow (`up`, `down`, `left`, `right`); X11 also takes keysym names such as `Print`. Old keybinding, saved-action and marks settings are ignored.
 
 Edit the file by hand or with `curuk settings`, then `curuk reload` (the settings window does it on Save). A config with errors is not applied; a hotkey that another app holds keeps the old one. Both raise a notification when `notify = true`. Start at login is a settings checkbox: LaunchAgent on macOS, `HKCU\...\Run` on Windows, `~/.config/autostart` on Linux/BSD.
 
@@ -103,7 +103,7 @@ Hotkey collisions (desktop daemon only; the BIOS/UEFI itself is unaffected):
 - Default `alt+;`: shadows Excel "visible cells", Emacs `comment-dwim` and the macOS `…` character while the daemon runs. macOS reads the physical ANSI `;` key.
 - macOS + VoiceOver, if you choose `ctrl+alt+space`: `Control+Option+Space` is VoiceOver's VO+Space chord (activate focused item) and may conflict with the daemon; there is no guaranteed precedence when VoiceOver is enabled, so the grid may not open and the hotkey registration can fail. Set `open = ""` and bind an OS shortcut via an Automator Quick Action or an existing shortcut launcher to run `curuk panel`; App Shortcuts alone cannot run an arbitrary CLI. Registration failure or an empty value logs a warning and still starts IPC.
 - Windows: some apps reserve chords such as `Win+Space` (input language) or IME chords. If registration fails, the daemon logs a warning, keeps the keyboard hook and IPC running, and `curuk panel` or a desktop shortcut to `curuk.exe panel` works. While the grid is open, the configured chord also dismisses it (same as Esc); with `open = ""` there is no daemon chord to dismiss.
-- X11/BSD: an existing window manager grab on the chord makes `XGrabKey` fail; the daemon logs a warning and `curuk panel` still works. With `open = ""` no key is grabbed.
+- X11/BSD: an existing window manager grab on the chord makes `XGrabKey` fail; the daemon logs a warning and `curuk panel` still works. If another program holds the whole keyboard, `curuk panel` waits up to a second for it, then gives up with a notification instead of showing a grid that ignores keys. With `open = ""` no key is grabbed.
 - Wayland: there is never a daemon grab; bind `curuk panel` in the compositor (with or without `open`).
 - If the daemon already runs: `curuk panel` opens or toggles the grid, and `curuk quit` stops it; an OS shortcut can run either.
 
@@ -131,7 +131,7 @@ Open with the hotkey or `curuk panel`. Opening again while visible closes the gr
 - Digits set a count (up to 99) for the next scroll or arrow nudge: `5j` scrolls five steps, `20` then Right moves 20 pixels. Any other key drops the count.
 - Drag: pick the start with a letter, press Tab to anchor it (the grid resets so the drop can be anywhere; Space first for another display), pick the drop with letters, then press Return to emit one left-button drag from the anchor to the drop. Esc cancels.
 - Space restarts the grid on the next display (macOS, Windows, X11/BSD; no-op with one display and on Wayland).
-- Esc closes the grid without moving the pointer.
+- Esc closes the grid without moving the pointer. Holding it does not repeat into the app behind.
 - Before any click or scroll the display (or Wayland output) is re-checked; if its bounds changed, or an app in `excluded_apps` took focus, the grid closes and nothing is sent. Other focus changes do not cancel.
 
 The grid covers the display under the cursor, including the menu bar, taskbar and Dock, and works with no focused window; the initial aim is the cursor. The screen behind it is dimmed 50% and thin lines mark the cells, the same on every system. X11 without a compositor cannot dim: there only the labels and lines are drawn over the live screen. On Wayland the grid covers the chosen output.

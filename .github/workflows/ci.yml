@@ -28,6 +28,8 @@ jobs:
         run: cat build/quality-report.txt
       - name: X11 panel smoke test
         run: timeout 30s xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
+      - name: X11 keyboard test
+        run: timeout 60s xvfb-run -a -s '-screen 0 800x600x24' sh tests/x11/keyboard.sh
       - name: Build and test the Wayland-enabled binary
         run: |
           make clean

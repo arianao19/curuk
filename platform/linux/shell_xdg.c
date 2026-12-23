@@ -13,6 +13,7 @@
 #include "config.h"
 #include "curuk.h"
 #include "curuk_icon.h"
+#include "hotkey.h"
 #include "ipc.h"
 #include "log.h"
 #include "shell.h"
@@ -209,24 +210,8 @@ platform_install(bool install, const char *config_path)
 bool
 xdg_hotkey_valid(const char *keys)
 {
-    static const char *const mods[] = { "ctrl", "control", "alt", "option", "shift", "super", "cmd", "win" };
-    const char *p = keys;
-    if (!p || !*p)
-        return false;
-    for (;;) {
-        const char *plus = strchr(p, '+');
-        size_t n = plus ? (size_t)(plus - p) : strlen(p);
-        if (!n || n >= KEY_MAX)
-            return false;
-        if (!plus)
-            return true; /* the key itself; the backend resolves the keysym */
-        bool known = false;
-        for (size_t i = 0; i < sizeof mods / sizeof *mods; i++)
-            known |= strlen(mods[i]) == n && strncasecmp(p, mods[i], n) == 0;
-        if (!known)
-            return false;
-        p = plus + 1;
-    }
+    Hotkey hk;
+    return hotkey_parse(keys, &hk); /* X11 resolves the key names we do not know */
 }
 
 #ifndef CURUK_WITH_GTK

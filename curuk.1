@@ -1,0 +1,133 @@
+.Dd December 23, 2026
+.Dt CURUK 1
+.Os
+.Sh NAME
+.Nm curuk
+.Nd move and click the mouse from the keyboard
+.Sh SYNOPSIS
+.Nm
+.Op Fl c Ar file
+.Op Fl -no-tray
+.Nm
+.Op Fl c Ar file
+.Ar command
+.Sh DESCRIPTION
+Without a command,
+.Nm
+runs as a daemon.
+The hotkey, by default Alt+; (Option+; on macOS), opens a grid over the display.
+Each letter picks a smaller part of it until the crosshair sits on the target.
+.Pp
+With a command,
+.Nm
+controls the running daemon:
+.Bl -tag -width Ds
+.It Cm panel
+Open the grid, or close it when it is open.
+On Wayland, bind this command to a key in the compositor.
+.It Cm move Ar x y
+Move the pointer.
+.It Cm left_click | right_click | middle_click | double_click
+Click at the pointer.
+.It Cm scroll Ar dx dy
+Scroll at the pointer.
+.It Cm reload
+Read the configuration file again.
+.It Cm settings
+Open the settings window.
+.It Cm install | uninstall
+Add
+.Nm
+to the application launcher, or remove it.
+.It Cm quit
+Stop the daemon.
+.El
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl c , -config Ar file
+Use
+.Ar file
+instead of the default configuration file.
+.It Fl -no-tray
+Show no tray or menu bar icon.
+.It Fl v , -version
+Print the version.
+.It Fl h , -help
+Print a summary of the options and commands.
+.El
+.Sh KEYS
+Keys are named as on a US keyboard and matched by position.
+.Bl -tag -width "h, j, k, l" -compact
+.It letters
+Pick one of the 20 cells shown.
+.It Enter
+Left click and close.
+.It ;
+Left click and start over.
+.It m
+Right click.
+.It y
+Double click.
+.It Tab
+Start a drag here; Enter drops it.
+.It \&.
+Repeat the last action.
+.It h, j, k, l
+Scroll left, down, up, right.
+.It arrows
+Move the crosshair one pixel.
+.It digits
+Count for the next scroll or arrow.
+.It Backspace
+Undo the last letter.
+.It Space
+Go to the next display.
+.It Esc
+Close the grid.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev CURUK_BACKEND
+.Cm x11
+or
+.Cm wayland ,
+to choose the backend in a build that has both.
+.It Ev CURUK_LOG
+Set to
+.Cm debug
+for more messages.
+.It Ev XDG_RUNTIME_DIR
+Directory of the command socket.
+.El
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa ~/.config/curuk/curuk.toml
+Configuration on Linux and BSD.
+.It Pa ~/Library/Application Support/curuk/curuk.toml
+Configuration on macOS.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+A configuration file:
+.Bd -literal -offset indent
+[keybindings]
+open = "ctrl+shift+g"
+
+[general]
+scroll_step = 3
+excluded_apps = ["KeePassXC"]
+.Ed
+.Pp
+A hotkey is one key after any of
+.Cm ctrl , alt , shift
+and
+.Cm super
+.Pq Cm cmd
+or
+.Cm win .
+The key is a character, F1 to F12, or
+.Cm space , enter , escape , tab , backspace , up , down , left
+or
+.Cm right .

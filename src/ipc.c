@@ -201,7 +201,7 @@ ipc_server_start(void)
         return false;
     }
 
-    if (listen(s_server_fd, 4) < 0) {
+    if (listen(s_server_fd, SOMAXCONN) < 0) {
         LOG_ERR("listen: %s", strerror(errno));
         close(s_server_fd);
         s_server_fd = -1;

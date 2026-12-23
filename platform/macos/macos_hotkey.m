@@ -3,6 +3,7 @@
 #include "curuk.h"
 #include "log.h"
 #include "macos_hotkey.h"
+#include "hotkey.h"
 
 #include <string.h>
 #include <strings.h>
@@ -23,32 +24,37 @@ static EventHandlerRef s_hk_handler = NULL;
 static UInt32          s_hk_next_id = 1;
 
 static const struct {
-    const char *name;
+    int key; /* as in Hotkey.key */
     UInt32 code;
 } s_keycode_map[] = {
-    {"a",0x00},{"b",0x0B},{"c",0x08},{"d",0x02},{"e",0x0E},
-    {"f",0x03},{"g",0x05},{"h",0x04},{"i",0x22},{"j",0x26},
-    {"k",0x28},{"l",0x25},{"m",0x2E},{"n",0x2D},{"o",0x1F},
-    {"p",0x23},{"q",0x0C},{"r",0x0F},{"s",0x01},{"t",0x11},
-    {"u",0x20},{"v",0x09},{"w",0x0D},{"x",0x07},{"y",0x10},
-    {"z",0x06},{";",0x29},{".",0x2F},
-    {"0",0x1D},{"1",0x12},{"2",0x13},{"3",0x14},{"4",0x15},
-    {"5",0x17},{"6",0x16},{"7",0x1A},{"8",0x1C},{"9",0x19},
-    {"return",0x24},{"escape",0x35},{"space",0x31},{"tab",0x30},
-    {"delete",0x33},{"backspace",0x33},
-    {"up",0x7E},{"down",0x7D},{"left",0x7B},{"right",0x7C},
-    {"f1",0x7A},{"f2",0x78},{"f3",0x63},{"f4",0x76},
-    {"f5",0x60},{"f6",0x61},{"f7",0x62},{"f8",0x64},
-    {"f9",0x65},{"f10",0x6D},{"f11",0x67},{"f12",0x6F},
-    {NULL, 0}
+    {'a',0x00},{'b',0x0B},{'c',0x08},{'d',0x02},{'e',0x0E},
+    {'f',0x03},{'g',0x05},{'h',0x04},{'i',0x22},{'j',0x26},
+    {'k',0x28},{'l',0x25},{'m',0x2E},{'n',0x2D},{'o',0x1F},
+    {'p',0x23},{'q',0x0C},{'r',0x0F},{'s',0x01},{'t',0x11},
+    {'u',0x20},{'v',0x09},{'w',0x0D},{'x',0x07},{'y',0x10},
+    {'z',0x06},{';',0x29},{'.',0x2F},
+    {'0',0x1D},{'1',0x12},{'2',0x13},{'3',0x14},{'4',0x15},
+    {'5',0x17},{'6',0x16},{'7',0x1A},{'8',0x1C},{'9',0x19},
+    {'\r',0x24},{27,0x35},{' ',0x31},{'\t',0x30},{127,0x33},
+    {0x81,0x7E},{0x82,0x7D},{0x83,0x7B},{0x84,0x7C},
+    {HOTKEY_F1,0x7A},{HOTKEY_F1+1,0x78},{HOTKEY_F1+2,0x63},{HOTKEY_F1+3,0x76},
+    {HOTKEY_F1+4,0x60},{HOTKEY_F1+5,0x61},{HOTKEY_F1+6,0x62},{HOTKEY_F1+7,0x64},
+    {HOTKEY_F1+8,0x65},{HOTKEY_F1+9,0x6D},{HOTKEY_F1+10,0x67},{HOTKEY_F1+11,0x6F},
+    {0, 0}
 };
+
+static bool
+printable(int key)
+{
+    return key > ' ' && key < 127;
+}
 
 int
 macos_keycode_ascii(unsigned code)
 {
-    for (int i = 0; s_keycode_map[i].name; i++)
-        if (s_keycode_map[i].code == code && !s_keycode_map[i].name[1])
-            return s_keycode_map[i].name[0];
+    for (int i = 0; s_keycode_map[i].key; i++)
+        if (s_keycode_map[i].code == code && printable(s_keycode_map[i].key))
+            return s_keycode_map[i].key;
     return 0;
 }
 
@@ -92,8 +98,8 @@ keycode_label(UInt32 code, char out[CURUK_LABEL_MAX])
 bool
 macos_key_label(char us, char out[CURUK_LABEL_MAX])
 {
-    for (int i = 0; s_keycode_map[i].name; i++)
-        if (s_keycode_map[i].name[0] == us && !s_keycode_map[i].name[1])
+    for (int i = 0; s_keycode_map[i].key; i++)
+        if (s_keycode_map[i].key == us)
             return keycode_label(s_keycode_map[i].code, out);
     return false;
 }
@@ -101,60 +107,32 @@ macos_key_label(char us, char out[CURUK_LABEL_MAX])
 static bool
 parse_hotkey(const char *keys, UInt32 *out_mods, UInt32 *out_keycode)
 {
-    if (!keys || !keys[0] || !out_mods || !out_keycode)
+    Hotkey hk;
+    if (!hotkey_parse(keys, &hk) || !hk.key) {
+        LOG_ERR("unknown hotkey: '%s'", keys ? keys : "");
         return false;
-
-    UInt32 mods = 0;
-    const char *last_plus = strrchr(keys, '+');
-    const char *key_part  = last_plus ? last_plus + 1 : keys;
-    if (!*key_part)
-        return false;
-
-    const char *p = keys;
-    while (p < key_part) {
-        const char *end = strchr(p, '+');
-        if (!end || end >= key_part)
-            break;
-
-        size_t tlen = (size_t)(end - p);
-        char tok[KEY_MAX];
-        if (tlen >= sizeof tok)
-            tlen = sizeof(tok) - 1;
-        memcpy(tok, p, tlen);
-        tok[tlen] = '\0';
-
-        if (strcasecmp(tok, "cmd") == 0 || strcasecmp(tok, "command") == 0)
-            mods |= cmdKey;
-        else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0)
-            mods |= controlKey;
-        else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0)
-            mods |= optionKey;
-        else if (strcasecmp(tok, "shift") == 0)
-            mods |= shiftKey;
-
-        p = end + 1;
     }
+    *out_mods = (hk.mods & HOTKEY_SUPER ? cmdKey : 0) | (hk.mods & HOTKEY_CTRL ? controlKey : 0) |
+        (hk.mods & HOTKEY_ALT ? optionKey : 0) | (hk.mods & HOTKEY_SHIFT ? shiftKey : 0);
 
     /* The key that prints the character, else the key at its US position. */
-    for (int i = 0; !key_part[1] && s_keycode_map[i].name; i++) {
+    int found = -1;
+    for (int i = 0; s_keycode_map[i].key; i++) {
         char label[CURUK_LABEL_MAX];
-        if (!s_keycode_map[i].name[1] && keycode_label(s_keycode_map[i].code, label) &&
-            strcasecmp(label, key_part) == 0) {
-            *out_mods = mods;
-            *out_keycode = s_keycode_map[i].code;
-            return true;
+        if (s_keycode_map[i].key == hk.key && found < 0)
+            found = i;
+        if (printable(hk.key) && printable(s_keycode_map[i].key) &&
+            keycode_label(s_keycode_map[i].code, label) && strcasecmp(label, hk.name) == 0) {
+            found = i;
+            break;
         }
     }
-    for (int i = 0; s_keycode_map[i].name; i++) {
-        if (strcasecmp(s_keycode_map[i].name, key_part) == 0) {
-            *out_mods = mods;
-            *out_keycode = s_keycode_map[i].code;
-            return true;
-        }
+    if (found < 0) {
+        LOG_ERR("no key for hotkey: '%s'", keys);
+        return false;
     }
-
-    LOG_ERR("unknown key name: '%s'", key_part);
-    return false;
+    *out_keycode = s_keycode_map[found].code;
+    return true;
 }
 
 static OSStatus

@@ -12,6 +12,7 @@
 #include "../label_font.h"
 #include "../xkb_names.h"
 
+#include <errno.h>
 #include <cairo/cairo.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -448,22 +449,7 @@ static int xkb_to_panel(xkb_keysym_t sym, xkb_keycode_t code)
     int us = xkb_name_to_us(xkb_keymap_key_get_name(g_xkb_keymap, code));
     if (us) return us;
     /* No known position (virtual keyboards): go by the character. */
-    if (sym >= 'a' && sym <= 'z') return (int)sym;
-    if (sym >= 'A' && sym <= 'Z') return (int)sym;
-    if (sym >= '0' && sym <= '9') return (int)sym;
     if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) return '0' + (int)(sym - XKB_KEY_KP_0);
-    if (sym == XKB_KEY_comma) return ',';
-    if (sym == XKB_KEY_period) return '.';
-    if (sym == XKB_KEY_semicolon) return ';';
-    if (sym == XKB_KEY_apostrophe) return '\'';
-    if (sym == XKB_KEY_backslash) return '\\';
-    if (sym == XKB_KEY_bracketleft) return '[';
-    if (sym == XKB_KEY_bracketright) return ']';
-    if (sym == XKB_KEY_minus) return '-';
-    if (sym == XKB_KEY_equal) return '=';
-    if (sym == XKB_KEY_grave) return '`';
-    if (sym == XKB_KEY_plus) return '+';
-    if (sym == XKB_KEY_underscore) return '_';
     if (sym >= 0x20 && sym <= 0x7e) return (int)sym;
     return 0;
 }
@@ -1215,29 +1201,9 @@ static void wl_run(void)
         nfds++;
     }
     while (g_running) {
-        wl_display_flush(g_display);
         if (g_portal) {
             /* Drain portal signals (session closed) and keep the portal
                mapping in step with live wl_output layout updates. */
-            portal_dispatch(g_portal);
-            if (portal_revoked(g_portal) && panel_active)
-                panel_close();
-        }
-        int timeout = 100;
-        if (reshow) {
-            reshow_step();
-            timeout = 10;
-        }
-        int n = nfds + portal_poll_prepare(g_portal, fds + nfds, &timeout);
-        int polled = poll(fds, (nfds_t)n, timeout);
-        portal_poll_check(g_portal, polled < 0 ? NULL : fds + nfds);
-        if (polled < 0)
-            continue;
-        if (fds[0].revents & POLLIN)
-            wl_dispatch();
-        else
-            wl_display_dispatch_pending(g_display);
-        if (g_portal) {
             portal_dispatch(g_portal);
             if (portal_revoked(g_portal) && panel_active)
                 panel_close();
@@ -1254,6 +1220,26 @@ static void wl_run(void)
            newest state now that release events were dispatched. */
         if (g_overlay.visible && g_overlay.configured && g_overlay.redraw_pending)
             overlay_redraw_internal();
+        int timeout = -1;
+        if (reshow) {
+            reshow_step();
+            timeout = 10;
+        }
+        /* A roundtrip above may have queued events that poll() cannot see. */
+        int queued = wl_display_dispatch_pending(g_display);
+        if (queued < 0)
+            break;
+        if (queued > 0)
+            continue;
+        bool blocked = wl_display_flush(g_display) < 0 && errno == EAGAIN;
+        fds[0].events = (short)(blocked ? POLLIN | POLLOUT : POLLIN);
+        int n = nfds + portal_poll_prepare(g_portal, fds + nfds, &timeout);
+        int polled = poll(fds, (nfds_t)n, timeout);
+        portal_poll_check(g_portal, polled < 0 ? NULL : fds + nfds);
+        if (polled < 0)
+            continue;
+        if (fds[0].revents & (POLLIN | POLLERR | POLLHUP))
+            wl_dispatch();
         if (nfds > 1 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))
             ipc_dispatch();
     }

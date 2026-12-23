@@ -15,6 +15,8 @@ open = "alt+;"
 [general]
 # Steps per h/j/k/l scroll key press inside the grid (1-64).
 scroll_step = 3
+# Apps the grid must not open over, at most 8. The list may span lines.
+# excluded_apps = ["KeePassXC"]
 # Menu bar / tray icon (Linux: needs a StatusNotifierItem host and a
 # CURUK_WITH_GTK=1 build). `curuk --no-tray` hides it for one run.
 tray = true

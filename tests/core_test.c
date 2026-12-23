@@ -6,6 +6,7 @@
 #include "curuk.h"
 #include "config.h"
 #include "ipc.h"
+#include "hotkey.h"
 #include "ipc_parse.h"
 #include "keys.h"
 #include "panel.h"
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -360,6 +362,43 @@ test_config_write(void)
     assert(strcmp(g_cfg.excluded_apps[1], "C:\\Apps\\x.exe") == 0);
     remove(path);
 
+    /* An array over several lines loads whole and is replaced whole. */
+    write_text(path, "[general]\nexcluded_apps = [ # why\n  \"KeePassXC\", # ]\n\n  \"C#] App\",\n]\ntray = false\n");
+    reset();
+    assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 2 && !g_cfg.tray);
+    assert(config_is_excluded_app(&g_cfg, "KeePassXC") && config_is_excluded_app(&g_cfg, "C#] App"));
+    assert(config_set(path, "general", "excluded_apps", "[\"a\"]"));
+    assert_text(path, "[general]\nexcluded_apps = [\"a\"]\ntray = false\n");
+    write_text(path, "[general]\nexcluded_apps = \"one\"\n");
+    reset();
+    assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 1);
+    /* A list that would lose names is an error, not a shorter list. */
+    static const char *const broken[] = {
+        "[\"a\",\n\"b\"\n", "[\"a\", b]\n", "[\"a]\n", "a\n",
+        "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]\n",
+    };
+    for (size_t i = 0; i < sizeof broken / sizeof *broken; i++) {
+        char text[128];
+        snprintf(text, sizeof text, "[general]\nexcluded_apps = %s", broken[i]);
+        write_text(path, text);
+        reset();
+        assert(!config_load(&g_cfg, path));
+    }
+    remove(path);
+#ifndef _WIN32
+    /* A symlinked config stays a symlink; its target gets the change. */
+    char target[300];
+    snprintf(target, sizeof target, "%s/target.toml", dir);
+    write_text(target, "[general]\ntray = true\n");
+    assert(symlink("target.toml", path) == 0);
+    assert(config_set(path, "general", "tray", "false"));
+    struct stat link;
+    assert(lstat(path, &link) == 0 && S_ISLNK(link.st_mode));
+    assert_text(target, "[general]\ntray = false\n");
+    remove(path);
+    remove(target);
+#endif
+
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);
     assert(config_set(sub, "general", "notify", "false"));
@@ -516,6 +555,28 @@ test_settings_save(void)
 }
 
 static void
+test_hotkey_parse(void)
+{
+    static const struct { const char *text; unsigned mods; int key; } good[] = {
+        { "alt+;", HOTKEY_ALT, ';' }, { "Ctrl+Shift+G", HOTKEY_CTRL | HOTKEY_SHIFT, 'g' },
+        { "cmd+win+Enter", HOTKEY_SUPER, '\r' }, { "option+f12", HOTKEY_ALT, HOTKEY_F1 + 11 },
+        { "f1", 0, HOTKEY_F1 }, { "f", 0, 'f' }, { "ctrl+up", HOTKEY_CTRL, 0x81 },
+        { "super+F13", HOTKEY_SUPER, 0 }, { "Print", 0, 0 },
+    };
+    static const char *const bad[] = {
+        "", "+", "alt+", "+g", "alt++", "hyper+g", "altgr+;", "ctl+g", "alt +;", "alt-;+g",
+        "ctrl+alt+shift+super+win+backspace",
+    };
+    Hotkey hk;
+    for (size_t i = 0; i < sizeof good / sizeof *good; i++)
+        assert(hotkey_parse(good[i].text, &hk) && hk.mods == good[i].mods && hk.key == good[i].key);
+    assert(hotkey_parse("super+F13", &hk) && strcmp(hk.name, "F13") == 0);
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        assert(!hotkey_parse(bad[i], &hk));
+    assert(!hotkey_parse(NULL, &hk));
+}
+
+static void
 test_ipc_parse(void)
 {
     IpcCmd cmd = {0};
@@ -530,6 +591,27 @@ test_ipc_parse(void)
 #ifndef _WIN32
 /* The command can arrive after the connection was accepted; it must not wait
    for the next client, and a client that says nothing must not hold the grid. */
+/* A burst while the daemon is busy waits its turn instead of failing. */
+static void
+test_ipc_burst(void)
+{
+    char runtime[] = "/tmp/curuk-core-ipc-XXXXXX";
+    assert(mkdtemp(runtime) != NULL);
+    assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    assert(ipc_server_start());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+    int fds[40];
+    for (int i = 0; i < 40; i++) {
+        fds[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(fds[i] >= 0 && fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
+        assert(connect(fds[i], (struct sockaddr *)&addr, sizeof addr) == 0);
+    }
+    for (int i = 0; i < 40; i++) close(fds[i]);
+    ipc_server_stop();
+    assert(rmdir(runtime) == 0);
+}
+
 static void
 test_ipc_late_command(void)
 {
@@ -1584,9 +1666,11 @@ main(void)
     test_reload();
     test_settings_save();
     test_ipc_parse();
+    test_hotkey_parse();
     test_ipc_liveness();
 #ifndef _WIN32
     test_ipc_late_command();
+    test_ipc_burst();
 #endif
     test_labels();
     test_two_step_and_case();

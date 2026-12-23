@@ -169,7 +169,7 @@ ifneq ($(filter Linux FreeBSD OpenBSD NetBSD,$(TARGET_OS)),)
 endif
 
 SRCS = src/main.c src/log.c src/platform_draw.c src/config.c \
-       src/ipc_parse.c src/ipc_command.c src/panel.c src/shell.c \
+       src/ipc_parse.c src/ipc_command.c src/panel.c src/shell.c src/hotkey.c \
        $(IPC_SRC) $(PROTO_SRC) $(PLAT_SRCS)
 
 OBJS = $(SRCS:.c=.o)
@@ -288,11 +288,15 @@ clean:
 	find src platform -type f \( -name '*.o' -o -name '*.d' \) -delete
 
 DATADIR = $(PREFIX)/share
+# OpenBSD looks for local pages in /usr/local/man only.
+MANDIR = $(if $(filter OpenBSD,$(TARGET_OS)),$(PREFIX)/man,$(DATADIR)/man)
 XDG_DATA = $(filter Linux FreeBSD OpenBSD NetBSD,$(TARGET_OS))
 
 install: $(BIN)
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(BIN) $(DESTDIR)$(BINDIR)/$(BIN)
+	install -d $(DESTDIR)$(MANDIR)/man1
+	install -m 644 curuk.1 $(DESTDIR)$(MANDIR)/man1/curuk.1
 ifneq ($(XDG_DATA),)
 	install -d $(DESTDIR)$(DATADIR)/applications $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps \
 	           $(DESTDIR)$(DATADIR)/icons/hicolor/48x48/apps $(DESTDIR)$(DATADIR)/icons/hicolor/256x256/apps
@@ -303,7 +307,7 @@ ifneq ($(XDG_DATA),)
 endif
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/$(BIN)
+	rm -f $(DESTDIR)$(BINDIR)/$(BIN) $(DESTDIR)$(MANDIR)/man1/curuk.1
 ifneq ($(XDG_DATA),)
 	rm -f $(DESTDIR)$(DATADIR)/applications/org.curuk.Curuk.desktop \
 	      $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/curuk.svg \
@@ -336,9 +340,9 @@ audit-keys:
 	@./scripts/keybinding-audit.sh example.toml
 
 TEST_SRCS = tests/core_test.c src/config.c src/ipc_parse.c src/log.c src/platform_draw.c \
-            src/panel.c src/ipc_command.c src/shell.c $(IPC_SRC)
+            src/panel.c src/ipc_command.c src/shell.c src/hotkey.c $(IPC_SRC)
 TEST_HDRS = src/curuk.h src/shell.h src/config.h src/ipc_parse.h src/ipc.h src/ipc_command.c \
-            src/log.h src/platform_draw.h src/panel.h
+            src/log.h src/platform_draw.h src/panel.h src/hotkey.h
 
 $(TEST_BIN): $(TEST_SRCS) $(TEST_HDRS)
 	install -d build/tests

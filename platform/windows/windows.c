@@ -1,4 +1,5 @@
 #include "curuk.h"
+#include "hotkey.h"
 #include "ipc.h"
 #include "keys.h"
 #include "log.h"
@@ -30,6 +31,7 @@ static RECT overlay_bounds;
 static UINT open_key;
 static UINT open_modifiers;
 static bool swallowed[256];
+static DWORD swallowed_time; /* of the last press the grid took */
 static bool open_held; /* open chord still down: its auto-repeat must not toggle */
 static bool frontmost;
 #define SURFACE_TIMER 1
@@ -378,17 +380,23 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
                 /* The open chord dismisses (Esc toggle), never acts as a grid key. */
                 if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
                     swallowed[vk] = true;
+                    swallowed_time = key->time;
                     if (!open_held) PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
                     return 1;
                 }
                 int k = key_code(vk, key->flags & LLKHF_EXTENDED ? 0 : key->scanCode);
                 if (k) {
                     swallowed[vk] = true;
+                    swallowed_time = key->time;
                     PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)k, 0);
                     return 1;
                 }
+            } else if (swallowed[vk] && key->time - swallowed_time < 1500) {
+                /* Repeat of a press the grid took. Repeats come at most 1 s apart; the
+                   limit frees a key whose release an elevated window kept from us. */
+                swallowed_time = key->time;
+                return 1;
             } else if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
-                if (swallowed[vk]) return 1; /* repeat of the press that closed it */
                 open_held = true;
             }
         }
@@ -398,34 +406,31 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
 
 static bool parse_open(const char *binding, UINT *out_mods, UINT *out_key)
 {
-    char keys[KEY_MAX];
-    size_t n = strlen(binding);
-    if (n == 0 || n >= sizeof keys) return false;
-    memcpy(keys, binding, n + 1);
-    char *token = strtok(keys, "+");
-    if (!token) return false;
-    UINT mods = 0;
-    char *next;
-    while ((next = strtok(NULL, "+")) != NULL) {
-        if (_stricmp(token, "ctrl") == 0 || _stricmp(token, "control") == 0) mods |= MOD_CONTROL;
-        else if (_stricmp(token, "alt") == 0 || _stricmp(token, "option") == 0) mods |= MOD_ALT;
-        else if (_stricmp(token, "shift") == 0) mods |= MOD_SHIFT;
-        else if (_stricmp(token, "win") == 0 || _stricmp(token, "super") == 0) mods |= MOD_WIN;
-        else return false;
-        token = next;
-    }
-    UINT key;
-    if (_stricmp(token, "space") == 0) key = VK_SPACE;
-    else if (_stricmp(token, "escape") == 0) key = VK_ESCAPE;
-    else if (_stricmp(token, "return") == 0 || _stricmp(token, "enter") == 0) key = VK_RETURN;
-    else if (token[0] && !token[1]) {
-        SHORT mapped = VkKeyScanA(token[0]);
+    Hotkey hk;
+    if (!hotkey_parse(binding, &hk)) return false;
+    UINT key = 0;
+    if (hk.key >= HOTKEY_F1) key = (UINT)(VK_F1 + hk.key - HOTKEY_F1);
+    else switch (hk.key) {
+    case 0: return false;
+    case ' ': key = VK_SPACE; break;
+    case 27: key = VK_ESCAPE; break;
+    case '\r': key = VK_RETURN; break;
+    case '\t': key = VK_TAB; break;
+    case 127: key = VK_BACK; break;
+    case 0x81: key = VK_UP; break;
+    case 0x82: key = VK_DOWN; break;
+    case 0x83: key = VK_LEFT; break;
+    case 0x84: key = VK_RIGHT; break;
+    default: {
+        SHORT mapped = VkKeyScanA((char)hk.key);
         /* A character the layout lacks, or only prints shifted: its US position. */
-        UINT scan = mapped == -1 || HIBYTE(mapped) ? scan_of_us(token[0]) : 0;
+        UINT scan = mapped == -1 || HIBYTE(mapped) ? scan_of_us(hk.key) : 0;
         key = scan ? MapVirtualKeyA(scan, MAPVK_VSC_TO_VK) : LOBYTE(mapped);
         if (!key || (mapped == -1 && !scan)) return false;
-    } else return false;
-    *out_mods = mods;
+    }
+    }
+    *out_mods = (hk.mods & HOTKEY_CTRL ? MOD_CONTROL : 0u) | (hk.mods & HOTKEY_ALT ? MOD_ALT : 0u) |
+                (hk.mods & HOTKEY_SHIFT ? MOD_SHIFT : 0u) | (hk.mods & HOTKEY_SUPER ? MOD_WIN : 0u);
     *out_key = key;
     return true;
 }
@@ -465,12 +470,6 @@ bool windows_hotkey_valid(const char *keys)
     return keys && parse_open(keys, &mods, &key);
 }
 
-static void panel_acquire(void) {}
-static void panel_release(void) {}
-static void panel_show(Rect screen) { overlay_show(screen); }
-static void panel_hide(void) { overlay_hide(); }
-static bool panel_scope(CurukScope *scope) { return windows_mark_context(scope); }
-
 static void windows_run(void)
 {
     MSG message;
@@ -496,14 +495,12 @@ static const struct platform_ops windows_ops = {
     .mouse_drag = mouse_drag,
     .hotkey_register = hotkey_register,
     .hotkey_unregister_all = hotkey_unregister_all,
-    .panel_acquire = panel_acquire,
-    .panel_release = panel_release,
-    .panel_show = panel_show,
+    .panel_show = overlay_show,
     .key_label = key_label,
-    .panel_hide = panel_hide,
+    .panel_hide = overlay_hide,
     .panel_draw = overlay_draw,
     .panel_frontmost = overlay_frontmost,
-    .panel_scope = panel_scope,
+    .panel_scope = windows_mark_context,
     .run = windows_run,
     .quit = windows_quit,
     .screen_bounds = screen_bounds,
