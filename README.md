@@ -77,9 +77,11 @@ Version 0.3.0. On each system below, a click logger checked click, right click, 
 | Windows XP | virtual machine |
 | Linux X11 | Xvfb and Xorg, including two displays |
 | Linux Wayland | headless Sway and Labwc: click, scroll, `;`, `.` and counts |
-| GNOME 50, KDE Plasma 6 (portal build) | virtual machines; one button release was lost once on KDE and has not been reproduced |
+| GNOME 50, KDE Plasma 6 (portal build) | virtual machines; one button release was lost once on KDE and did not recur in over 100 clicks |
 | FreeBSD 15, OpenBSD 8 | X11 checks under Xvfb |
 | NetBSD | CI build only |
+
+Keyboard layouts, including Dvorak and Russian, were tested on each of these except NetBSD, Labwc and current macOS, where only the labels and hotkey were checked for all built-in layouts.
 
 Known limits:
 

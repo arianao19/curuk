@@ -10,7 +10,14 @@ xev >/dev/null 2>&1 & keep=$! # Xvfb forgets the layout when its last client lea
 trap 'kill $keep $pid 2>/dev/null || true; rm -rf "$runtime"' EXIT
 sleep 0.5
 at() { xdotool getmouselocation | awk '{print $1, $2}' | tr -d 'xy:'; }
-expect() { test "$(at)" = "$2" || { echo "$layout: $1 went to $(at), want $2" >&2; exit 1; }; }
+expect() {
+  tries=0
+  until test "$(at)" = "$2"; do
+    tries=$((tries + 1))
+    test $tries -lt 20 || { echo "$layout: $1 went to $(at), want $2" >&2; exit 1; }
+    sleep 0.1
+  done
+}
 opened() { grep -c 'grid opened' "$runtime/log" || true; }
 for layout in us us:dvorak us:colemak fr de ru gr ara il; do
   case $layout in *:*) variant=${layout#*:} ;; *) variant= ;; esac
@@ -23,12 +30,12 @@ for layout in us us:dvorak us:colemak fr de ru gr ara il; do
   # keycode position cell centre: S, T, B, U on the 5x4 grid of 160x150 cells
   for step in '39 240 225' '28 720 75' '56 720 375' '30 240 525'; do
     ./curuk panel; sleep 0.2
-    xdotool key "${step%% *}" 36; sleep 0.15
+    xdotool key "${step%% *}" 36
     expect "key ${step%% *}" "${step#* }"
   done
-  ./curuk panel; sleep 0.2; xdotool key 38 47; sleep 0.2; expect 'position ;' '80 225'
+  ./curuk panel; sleep 0.2; xdotool key 38 47; expect 'position ;' '80 225'
   xdotool key Escape; sleep 0.1; xdotool mousemove 400 300
-  ./curuk panel; sleep 0.2; xdotool key 60; sleep 0.2; expect 'position .' '80 225'
+  ./curuk panel; sleep 0.2; xdotool key 60; expect 'position .' '80 225'
   # The hotkey: the key that prints ';', else its US position (47).
   code=$(xmodmap -pke | awk '$4 == "semicolon" { print $2; exit }')
   before=$(opened); xdotool keydown 64 key "${code:-47}" keyup 64; sleep 0.3
