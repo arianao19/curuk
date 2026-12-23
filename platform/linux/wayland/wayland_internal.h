@@ -127,6 +127,7 @@ Portal *portal_create(void);
 void portal_destroy(Portal *p);
 bool portal_ready(const Portal *p);
 bool portal_revoked(const Portal *p);
+bool portal_busy(const Portal *p); /* queued input not sent yet */
 bool portal_start(Portal *p);
 void portal_dispatch(Portal *p);
 bool portal_move(Portal *p, double x, double y);
@@ -144,6 +145,7 @@ static inline Portal *portal_create(void) { return NULL; }
 static inline void portal_destroy(Portal *p) { (void)p; }
 static inline bool portal_ready(const Portal *p) { (void)p; return false; }
 static inline bool portal_revoked(const Portal *p) { (void)p; return false; } /* no portal */
+static inline bool portal_busy(const Portal *p) { (void)p; return false; }
 static inline bool portal_start(Portal *p) { (void)p; return false; }
 static inline void portal_dispatch(Portal *p) { (void)p; }
 static inline bool portal_move(Portal *p, double x, double y) { (void)p; (void)x; (void)y; return false; }

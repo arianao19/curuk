@@ -30,6 +30,8 @@ case "${1:-sway}" in
     ;;
   labwc)
     unset DISPLAY WAYLAND_DISPLAY
+    # Unbind the desktop: a click there would open a menu that takes the keys.
+    printf '%s\n' '<labwc_config><mouse><context name="Root"><mousebind button="Left" action="Press"/></context></mouse></labwc_config>' >"$runtime/rc.xml"
     labwc -C "$runtime" >"$runtime/compositor.log" 2>&1 &
     ;;
   *)
@@ -65,7 +67,27 @@ motion=$(grep 'zwlr_virtual_pointer.*motion_absolute' "$runtime/curuk.log" | tai
 if grep -Eq 'configure.*1280x720' "$runtime/compositor.log"; then
   printf '%s\n' "$motion" | awk '$1 > 0 && $2 == 0 { ok = 1 } END { exit !ok }' || { echo 'motion not at nudged coordinate' >&2; exit 1; }
 fi
-printf '%s\n' 'Verified Wayland grid, no pointer motion/axis/button before action, vertical scroll at aim, then click'
+# ';' clicks and keeps the grid, '3j' scrolls three steps, '.' repeats and closes.
+presses() { grep -Ec 'zwlr_virtual_pointer.*\.button\([0-9]+, 272, 1\)' "$runtime/curuk.log" || true; }
+opens() { grep -c 'grid opened' "$runtime/curuk.log" || true; }
+grew() { test "$(presses)" -ge "$1"; }
+axis() { grep 'zwlr_virtual_pointer.*\.axis(' "$runtime/curuk.log" | tail -1 | sed -E 's/.*, ([-0-9.]+)\).*/\1/'; }
+single=$(axis)
+clicks=$(presses)
+opened=$(opens)
+./curuk panel
+sleep 0.4
+wtype -s 150 q -s 150 ';' -s 250 a -s 150 3 -s 50 j -s 150 ';' -s 250 -k Escape -s 150
+wait_for grew $((clicks + 2))
+test "$(presses)" -eq $((clicks + 2))
+test "$(opens)" -eq $((opened + 1))
+awk -v one="$single" -v three="$(axis)" 'BEGIN { exit !(one > 0 && three == 3 * one) }'
+./curuk panel
+sleep 0.4
+wtype -s 150 . -s 150
+wait_for grew $((clicks + 3))
+test "$(presses)" -eq $((clicks + 3))
+printf '%s\n' 'Verified Wayland grid, no pointer motion/axis/button before action, vertical scroll at aim, click, ; click-and-stay, counted scroll and . repeat'
 ./curuk quit
 wait "$pid"
 pid=

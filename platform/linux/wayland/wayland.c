@@ -49,6 +49,9 @@ Portal *g_portal;
 static cairo_t *draw_cr;
 static Output *pointer_output;
 static bool panel_active;
+static bool reshow;        /* portal click-and-stay: overlay returns after the click */
+static uint32_t reshow_at;
+#define RESHOW_SETTLE_MS 60 /* the clicked window takes focus first */
 /* Registry truth for diagnostics: set from actual wl_registry.global events.
    g_* may also be bound by an earlier attempt in CURUK_BACKEND=wayland mode,
    so presence is judged from these flags only. */
@@ -369,6 +372,7 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int f
     if (map == MAP_FAILED) return;
     if (g_xkb_keymap) xkb_keymap_unref(g_xkb_keymap);
     if (g_xkb_state) xkb_state_unref(g_xkb_state);
+    g_xkb_state = NULL;
     g_xkb_keymap = xkb_keymap_new_from_string(g_xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, 0);
     munmap(map, size);
     if (g_xkb_keymap)
@@ -378,19 +382,35 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int f
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys)
 {
     (void)d; (void)k; (void)s; (void)keys;
-    if (panel_active && g_overlay.surface && sf == g_overlay.surface)
+    /* May arrive while the overlay is still being created, before panel_active. */
+    if (g_overlay.surface && sf == g_overlay.surface)
         g_overlay.keyboard_focus = true;
 }
+/* A click through the overlay takes keyboard focus away and gives it straight
+   back; by the time the compositor answers a sync, it has settled. */
+static void focus_settled(void *surface, struct wl_callback *cb, uint32_t serial)
+{
+    (void)serial;
+    wl_callback_destroy(cb);
+    if (panel_active && !reshow && surface == g_overlay.surface && !g_overlay.keyboard_focus)
+        panel_close();
+}
+static const struct wl_callback_listener focus_listener = { .done = focus_settled };
+
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
 {
     (void)d; (void)k; (void)s;
-    if (panel_active && g_overlay.surface && sf == g_overlay.surface) {
+    if (g_overlay.surface && sf == g_overlay.surface) {
         g_overlay.keyboard_focus = false;
         /* Layer-shell surfaces are keyboard-interactive and lose focus by
            user action; xdg portal overlays are gated by the portal session,
            so focus loss closes them only once the session is gone. */
-        if (g_overlay.role == WL_OVERLAY_LAYER || (g_portal && portal_revoked(g_portal)))
+        if (g_overlay.role == WL_OVERLAY_LAYER) {
+            struct wl_callback *cb = wl_display_sync(g_display);
+            if (cb) wl_callback_add_listener(cb, &focus_listener, sf);
+        } else if (panel_active && g_portal && portal_revoked(g_portal)) {
             panel_close();
+        }
     }
 }
 static void kb_modifiers(void *d, struct wl_keyboard *k, uint32_t serial,
@@ -997,6 +1017,11 @@ static void wl_mouse_scroll(double dx, double dy)
    acquire only prepares the surface; the single frame comes from panel_draw(). */
 static void wl_panel_acquire(void)
 {
+    if (panel_active && portal_input_ready()) {
+        reshow = true; /* wl_run finishes it once the queued click is out */
+        reshow_at = now_ms() + RESHOW_SETTLE_MS;
+        return;
+    }
     Output *o = pick_output();
     if (!o) return;
     /* wlroots fast path (layer-shell + virtual pointer) is unchanged and never
@@ -1049,7 +1074,7 @@ static void wl_panel_acquire(void)
 /* Single teardown hook: panel_open() closes via panel_release() only. */
 static void wl_panel_release(void)
 {
-    panel_active = false;
+    panel_active = reshow = false;
     overlay_destroy();
 }
 
@@ -1136,6 +1161,19 @@ static void wl_dispatch(void)
         g_running = false;
 }
 
+/* A new surface, because the clicked window now holds the keyboard focus. */
+static void reshow_step(void)
+{
+    if (portal_busy(g_portal)) {
+        reshow_at = now_ms() + RESHOW_SETTLE_MS;
+    } else if ((int32_t)(now_ms() - reshow_at) >= 0) {
+        reshow = panel_active = false;
+        overlay_destroy();
+        wl_panel_acquire();
+        overlay_redraw_internal();
+    }
+}
+
 static void wl_run(void)
 {
     int ipcfd = ipc_server_fd();
@@ -1159,6 +1197,10 @@ static void wl_run(void)
                 panel_close();
         }
         int timeout = 100;
+        if (reshow) {
+            reshow_step();
+            timeout = 10;
+        }
         int n = nfds + portal_poll_prepare(g_portal, fds + nfds, &timeout);
         int polled = poll(fds, (nfds_t)n, timeout);
         portal_poll_check(g_portal, polled < 0 ? NULL : fds + nfds);

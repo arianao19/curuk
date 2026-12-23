@@ -442,6 +442,12 @@ portal_ready(const Portal *p)
 }
 
 bool
+portal_busy(const Portal *p)
+{
+    return p && p->count;
+}
+
+bool
 portal_revoked(const Portal *p)
 {
     return p && (p->revoked || p->closing);

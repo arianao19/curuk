@@ -453,6 +453,8 @@ grid_key(int key)
             if (!act_click(MOUSE_LEFT, false))
                 return false;
             grid_reset();
+            if (g_ops->panel_acquire) /* the click may have cost GNOME and KDE the overlay */
+                g_ops->panel_acquire();
             return true;
         }
         if (!scope_valid()) {
