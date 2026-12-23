@@ -29,7 +29,9 @@ static RECT overlay_bounds;
 static UINT open_key;
 static UINT open_modifiers;
 static bool swallowed[256];
+static bool open_held; /* open chord still down: its auto-repeat must not toggle */
 static bool frontmost;
+#define SURFACE_TIMER 1
 static HWND shade; /* scrim under the colour-keyed overlay, only while the grid is open */
 static COLORREF transparency_key;
 
@@ -71,28 +73,30 @@ static void mouse_clicks(MouseBtn btn, double x, double y, UINT count)
 static void mouse_click(MouseBtn btn, double x, double y) { mouse_clicks(btn, x, y, 1); }
 static void mouse_dclick(double x, double y) { mouse_clicks(MOUSE_LEFT, x, y, 2); }
 
-/* One scoped left press at the anchor, a held move to the drop point, and a
-   release there; the release is sent whenever the press was sent. */
+/* Pixel to SendInput's 0..65535 range, rounded up so it maps back exactly. */
+static LONG absolute(double at, int origin, int size)
+{
+    return bounded_long(((at - origin) * 65536.0 + size - 1) / size);
+}
+
+/* Press at the anchor, held move, release at the drop, queued as one batch.
+   SetCursorPos would do for the position, but sends the app no held move. */
 static bool mouse_drag(double x0, double y0, double x1, double y1)
 {
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     INPUT events[3] = {0};
-    UINT width = (UINT)GetSystemMetrics(SM_CXSCREEN);
-    UINT height = (UINT)GetSystemMetrics(SM_CYSCREEN);
-    if (width == 0 || height == 0) return false;
+    if (width <= 0 || height <= 0) return false;
     if (!SetCursorPos(bounded_long(x0), bounded_long(y0))) return false;
-    events[0].type = INPUT_MOUSE;
     events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    events[1].type = INPUT_MOUSE;
-    events[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-    events[1].mi.dx = bounded_long((x1 - x0) * 65535.0 / width);
-    events[1].mi.dy = bounded_long((y1 - y0) * 65535.0 / height);
-    events[2].type = INPUT_MOUSE;
+    events[1].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    events[1].mi.dx = absolute(x1, left, width);
+    events[1].mi.dy = absolute(y1, top, height);
     events[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    bool ok = SendInput(1, &events[0], sizeof events[0]) == 1;
-    if (ok && SendInput(1, &events[1], sizeof events[1]) != 1) ok = false;
-    if (ok && !SetCursorPos(bounded_long(x1), bounded_long(y1))) ok = false;
-    if (SendInput(1, &events[2], sizeof events[2]) != 1) ok = false;
-    return ok;
+    for (int i = 0; i < 3; i++) events[i].type = INPUT_MOUSE;
+    UINT sent = SendInput(3, events, sizeof *events);
+    if (sent == 1 || sent == 2) SendInput(1, &events[2], sizeof *events); /* never leave it held */
+    return sent == 3;
 }
 
 static void mouse_scroll(double dx, double dy)
@@ -242,6 +246,7 @@ static void overlay_hide(void)
 {
     frontmost = false;
     ShowWindow(overlay, SW_HIDE);
+    SetTimer(overlay, SURFACE_TIMER, 10000, NULL);
     if (shade) DestroyWindow(shade); /* drops its full-screen surface */
     shade = NULL;
 }
@@ -272,6 +277,14 @@ overlay_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         panel_draw(r);
         EndPaint(window, &paint);
         draw_dc = NULL;
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == SURFACE_TIMER) {
+        /* A hidden window keeps its full-screen surface (59 MB at 5K). Shrinking it
+           costs the next open about 13 ms, so wait until the grid is idle. */
+        KillTimer(window, SURFACE_TIMER);
+        if (!frontmost)
+            SetWindowPos(window, NULL, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER);
         return 0;
     }
     if (message == WM_NCHITTEST) return HTTRANSPARENT;
@@ -316,12 +329,13 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
         DWORD vk = key->vkCode;
         if (vk < sizeof swallowed / sizeof *swallowed) {
             if (event == WM_KEYUP || event == WM_SYSKEYUP) {
+                if (vk == open_key) open_held = false;
                 if (swallowed[vk]) { swallowed[vk] = false; return 1; }
             } else if (g_mode == MODE_PANEL) {
                 /* The open chord dismisses (Esc toggle), never acts as a grid key. */
                 if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
                     swallowed[vk] = true;
-                    PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
+                    if (!open_held) PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
                     return 1;
                 }
                 int k = key_code(vk);
@@ -330,6 +344,9 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
                     PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)k, 0);
                     return 1;
                 }
+            } else if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
+                if (swallowed[vk]) return 1; /* repeat of the press that closed it */
+                open_held = true;
             }
         }
     }
@@ -475,7 +492,8 @@ void platform_init(int argc, char **argv)
     };
     if (!RegisterClassA(&shade_cls))
         LOG_WARN("cannot register the grid backdrop class");
-    overlay = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+    overlay = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+                              WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                               overlay_class, "Curuk", WS_POPUP, 0, 0, 0, 0,
                               NULL, NULL, instance, NULL);
     if (!overlay) {
