@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-26.04, ubuntu-22.04-arm, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev libxext-dev libxinerama-dev libxtst-dev \
+            libcairo2-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols \
+            cppcheck xvfb xauth xdotool x11-utils
+      - name: Quality gate (data-oriented)
+        run: make quality-gate
+      - name: Quality report
+        run: cat build/quality-report.txt
+      - name: X11 panel smoke test
+        run: timeout 30s xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
+      - name: Build and test the Wayland-enabled binary
+        run: |
+          make clean
+          make -j2 CURUK_WITH_WAYLAND=1
+          make test CURUK_WITH_WAYLAND=1
+          WAYLAND_DISPLAY=curuk-ci-missing timeout 30s xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
+      - name: Native Wayland panel smoke test
+        if: matrix.runner == 'ubuntu-26.04-arm'
+        run: |
+          sudo apt-get install -y sway wtype
+          timeout 30s sh scripts/smoke-wayland.sh
+
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15, macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keybinding audit
+        run: make audit-keys
+      - name: Build
+        run: make deps-check clean && make
+      - name: Core tests
+        run: make test
+      - name: Universal binary
+        if: runner.arch == 'ARM64'
+        run: |
+          make -j2 macos-universal
+          slices=$(/usr/bin/lipo -archs build/macos/curuk)
+          printf '%s\n' "$slices" | grep -qw x86_64
+          printf '%s\n' "$slices" | grep -qw arm64
+          build/macos/curuk --version
+
+  windows-build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [i686, x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64 with MSVCRT
+        if: matrix.arch != 'aarch64'
+        run: |
+          sudo apt-get update
+          target="${{ matrix.arch }}"
+          sudo apt-get install -y "gcc-mingw-w64-${target//_/-}-win32"
+          echo "CURUK_CC=${target}-w64-mingw32-gcc-win32" >> "$GITHUB_ENV"
+      - name: Install LLVM-MinGW for ARM64
+        if: matrix.arch == 'aarch64'
+        run: |
+          archive=llvm-mingw-20260616-ucrt-ubuntu-22.04-x86_64.tar.xz
+          curl -fsSL -o "$archive" "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/$archive"
+          echo "534b92e067b22a6b4441f48ae9240a3341b17825d04d577eab0cf85c44b4deda  $archive" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+          echo "CURUK_CC=aarch64-w64-mingw32-clang" >> "$GITHUB_ENV"
+      - name: Cross-build Curuk and its core tests
+        run: make -j2 TARGET_OS=Windows CC="$CURUK_CC" all build/tests/core_test.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            curuk.exe
+            build/tests/core_test.exe
+          if-no-files-found: error
+
+  windows-test:
+    needs: windows-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            runner: windows-latest
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+      - name: Run the CLI and core tests
+        shell: pwsh
+        run: |
+          & .\curuk.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build\tests\core_test.exe
+          exit $LASTEXITCODE
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build on FreeBSD (X11 path)
+        uses: vmactions/freebsd-vm@v1
+        with:
+          run: |
+            pkg install -y gmake pkgconf libX11 libXext libXinerama libXtst cairo
+            gmake audit-keys
+            gmake deps-check clean && gmake && gmake test && ./curuk --version
+
+  openbsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build on OpenBSD (X11 path)
+        uses: vmactions/openbsd-vm@v1
+        with:
+          run: |
+            pkg_add gmake pkgconf libX11 libXext libXinerama libXtst cairo
+            gmake audit-keys
+            gmake deps-check clean && gmake && gmake test && ./curuk --version
+
+  netbsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build on NetBSD (X11 path)
+        uses: vmactions/netbsd-vm@v1
+        with:
+          run: |
+            pkgin -y install gmake pkgconf libX11 libXext libXinerama libXtst cairo
+            gmake audit-keys
+            gmake deps-check clean && gmake && gmake test && ./curuk --version

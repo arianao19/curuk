@@ -1,0 +1,26 @@
+# curuk configuration
+# Copy to ~/.config/curuk/curuk.toml (Linux)
+#         ~/Library/Application Support/curuk/curuk.toml (macOS)
+#         %APPDATA%\Curuk\curuk.toml (Windows)
+# or pass with: curuk --config /path/to/this/file
+
+[keybindings]
+# One global hotkey opens the grid directly.
+# It shadows Alt+; inside apps (Excel "visible cells", Emacs comment-dwim, the
+# macOS "…" character); pick another chord if you need those. Set open = "" to
+# disable the daemon hotkey only and bind an OS shortcut to `curuk panel`.
+# On native Wayland there is no daemon grab: bind `curuk panel` in the compositor.
+open = "alt+;"
+
+[general]
+# Steps per h/j/k/l scroll key press inside the grid (1-64).
+scroll_step = 3
+# Menu bar / tray icon (Linux: needs a StatusNotifierItem host and a
+# CURUK_WITH_GTK=1 build). `curuk --no-tray` hides it for one run.
+tray = true
+# Desktop notifications for problems the daemon hits (hotkey taken,
+# config errors). Off: they only go to the log.
+notify = true
+
+# Old leader-command, grid, hints, marks and scroll-mode keys are retired
+# and ignored. Saved marks under <config>.marks and saved actions are never imported.

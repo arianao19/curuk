@@ -1,0 +1,318 @@
+/*
+ * ipc.c - Unix domain socket IPC
+ */
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE /* confstr(_CS_DARWIN_USER_TEMP_DIR) */
+#endif
+#include "ipc.h"
+#include "log.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+static char s_path[sizeof ((struct sockaddr_un){0}).sun_path];
+static int  s_server_fd = -1;
+static int  s_client_fd = -1;  /* currently accepted client */
+
+static bool
+fd_set_flags(int fd, bool cloexec, bool nonblock)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0)
+        return false;
+    if (cloexec && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+        return false;
+
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0)
+        return false;
+    if (nonblock && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return false;
+
+    return true;
+}
+
+static bool
+write_all(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+/* ── socket path ──────────────────────────────────────────────────────────── */
+
+const char *
+ipc_endpoint(void)
+{
+    if (s_path[0])
+        return s_path;
+
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    int n = -1;
+    if (runtime && runtime[0] == '/') {
+        n = snprintf(s_path, sizeof s_path, "%s/curuk.sock", runtime);
+    }
+#ifdef __APPLE__
+    /* No XDG_RUNTIME_DIR on macOS: use the per-user 0700 temp dir, since
+       another user can squat a predictable name in the shared /tmp. */
+    if (n < 0 || (size_t)n >= sizeof s_path) {
+        char dir[sizeof s_path];
+        size_t len = confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir);
+        n = len > 1 && len <= sizeof dir && dir[0] == '/'
+            ? snprintf(s_path, sizeof s_path, "%s%scuruk.sock", dir,
+                       dir[len - 2] == '/' ? "" : "/")
+            : -1;
+    }
+#endif
+    if (n < 0 || (size_t)n >= sizeof s_path) {
+        n = snprintf(s_path, sizeof s_path, "/tmp/curuk-%u.sock",
+                     (unsigned)getuid());
+    }
+    if (n < 0 || (size_t)n >= sizeof s_path) {
+        s_path[0] = '\0';
+    }
+    return s_path;
+}
+
+static int
+connect_endpoint(void)
+{
+    const char *path = ipc_endpoint();
+    if (!path || !path[0])
+        return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    if (!fd_set_flags(fd, true, false)) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    size_t path_size = strlen(path) + 1;
+    memcpy(addr.sun_path, path, path_size);
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_size);
+    if (connect(fd, (struct sockaddr *)&addr, addr_len) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool
+ipc_peer_alive(void)
+{
+    int fd = connect_endpoint();
+    if (fd < 0)
+        return false;
+    close(fd);
+    return true;
+}
+
+/* ── server ───────────────────────────────────────────────────────────────── */
+
+bool
+ipc_server_start(void)
+{
+    const char *path = ipc_endpoint();
+    if (!path || !path[0]) {
+        LOG_ERR("invalid IPC socket path");
+        return false;
+    }
+    /* Only a socket nobody answers on is stale; never steal a live one. */
+    if (s_server_fd >= 0 || ipc_peer_alive()) {
+        LOG_ERR("another curuk daemon is listening on %s", path);
+        return false;
+    }
+
+    s_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s_server_fd < 0) {
+        LOG_ERR("socket: %s", strerror(errno));
+        return false;
+    }
+    if (!fd_set_flags(s_server_fd, true, true)) {
+        LOG_ERR("fcntl(server): %s", strerror(errno));
+        close(s_server_fd);
+        s_server_fd = -1;
+        return false;
+    }
+
+    /* Remove stale socket, but never unlink arbitrary non-socket files. */
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            LOG_ERR("refusing to unlink non-socket path: %s", path);
+            close(s_server_fd);
+            s_server_fd = -1;
+            return false;
+        }
+        if (unlink(path) < 0) {
+            LOG_ERR("unlink %s: %s", path, strerror(errno));
+            close(s_server_fd);
+            s_server_fd = -1;
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        LOG_ERR("lstat %s: %s", path, strerror(errno));
+        close(s_server_fd);
+        s_server_fd = -1;
+        return false;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    size_t path_size = strlen(path) + 1;
+    memcpy(addr.sun_path, path, path_size);
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_size);
+
+    /* Owner-only from creation: a chmod after bind left the socket open to
+       the group or others under a lax umask until it ran. */
+    mode_t old_mask = umask(0177);
+    int bound = bind(s_server_fd, (struct sockaddr *)&addr, addr_len);
+    umask(old_mask);
+    if (bound < 0) {
+        LOG_ERR("bind %s: %s", path, strerror(errno));
+        close(s_server_fd);
+        s_server_fd = -1;
+        return false;
+    }
+
+    if (listen(s_server_fd, 4) < 0) {
+        LOG_ERR("listen: %s", strerror(errno));
+        close(s_server_fd);
+        s_server_fd = -1;
+        return false;
+    }
+
+    LOG_INFO("IPC server listening on %s", path);
+    return true;
+}
+
+void
+ipc_server_stop(void)
+{
+    if (s_client_fd >= 0) { close(s_client_fd); s_client_fd = -1; }
+    if (s_server_fd >= 0) { close(s_server_fd); s_server_fd = -1; }
+    unlink(ipc_endpoint());
+}
+
+int
+ipc_server_fd(void)
+{
+    return s_server_fd;
+}
+
+void
+ipc_dispatch(void)
+{
+    /* Accept new connection if needed */
+    if (s_client_fd < 0) {
+        s_client_fd = accept(s_server_fd, NULL, NULL);
+        if (s_client_fd < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                LOG_WARN("accept: %s", strerror(errno));
+            return;
+        }
+        if (!fd_set_flags(s_client_fd, true, false)) {
+            LOG_WARN("fcntl(client): %s", strerror(errno));
+            close(s_client_fd);
+            s_client_fd = -1;
+            return;
+        }
+    }
+
+    /* Read one line — sized to match client send limit (4096 + newline + NUL) */
+    static char buf[4098];
+    static int  buf_len = 0;
+
+    ssize_t n = read(s_client_fd, buf + buf_len,
+                     sizeof(buf) - (size_t)buf_len - 1);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return;
+        close(s_client_fd);
+        s_client_fd = -1;
+        buf_len = 0;
+        return;
+    }
+    if (n == 0) {
+        close(s_client_fd);
+        s_client_fd = -1;
+        buf_len = 0;
+        return;
+    }
+    buf_len += (int)n;
+    buf[buf_len] = '\0';
+
+    /* Process all complete lines */
+    char *start = buf;
+    char *nl;
+    while ((nl = memchr(start, '\n', (size_t)(buf + buf_len - start)))) {
+        *nl = '\0';
+        /* strip \r if present */
+        if (nl > start && nl[-1] == '\r')
+            nl[-1] = '\0';
+        ipc_dispatch_command(start);
+        start = nl + 1;
+    }
+
+    /* Shift remaining partial line to front */
+    int remaining = (int)(buf + buf_len - start);
+    if (remaining > 0 && start != buf)
+        memmove(buf, start, (size_t)remaining);
+    buf_len = remaining;
+}
+
+/* ── client ───────────────────────────────────────────────────────────────── */
+
+bool
+ipc_send_command(const char *cmd)
+{
+    if (!cmd)
+        return false;
+    const char *path = ipc_endpoint();
+    if (!path || !path[0])
+        return false;
+
+    int fd = connect_endpoint();
+    if (fd < 0)
+        return false;
+
+    /* Write command + newline */
+    size_t len = strlen(cmd);
+    if (len > 4096) {
+        close(fd);
+        return false;
+    }
+    char line[4098];
+    memcpy(line, cmd, len);
+    line[len] = '\n';
+
+    bool ok = write_all(fd, line, len + 1);
+    close(fd);
+    return ok;
+}

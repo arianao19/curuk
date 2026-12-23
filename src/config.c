@@ -1,0 +1,486 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "config.h"
+#include "log.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+void
+config_defaults(Config *cfg)
+{
+    memset(cfg, 0, sizeof *cfg);
+    memcpy(cfg->kb_open, "alt+;", sizeof "alt+;");
+    cfg->scroll_step = 3;
+    cfg->tray = true;
+    cfg->notify = true;
+}
+
+static char *
+ltrim(char *s)
+{
+    while (*s && isspace((unsigned char)*s))
+        s++;
+    return s;
+}
+
+static void
+rtrim(char *s)
+{
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1]))
+        *--e = '\0';
+}
+
+static const char *
+parse_string(const char *src, char *dst, size_t dstsz)
+{
+    if (*src != '"' || dstsz == 0)
+        return NULL;
+    src++;
+    size_t i = 0;
+    while (*src && *src != '"') {
+        if (*src == '\\') {
+            src++;
+            char esc;
+            switch (*src) {
+            case '"': case '\\': case '/': esc = *src; break;
+            case 'n': esc = '\n'; break;
+            case 't': esc = '\t'; break;
+            default: return NULL;
+            }
+            if (i + 1 >= dstsz)
+                return NULL;
+            dst[i++] = esc;
+            src++;
+            continue;
+        }
+        if (i + 1 >= dstsz)
+            return NULL;
+        dst[i++] = *src++;
+    }
+    if (*src != '"')
+        return NULL;
+    dst[i] = '\0';
+    return src + 1;
+}
+
+static bool
+parse_int_strict(const char *s, int *out)
+{
+    if (!s || !*s || !out)
+        return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX)
+        return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool
+parse_bool_strict(const char *s, bool *out)
+{
+    if (strcmp(s, "true") == 0)
+        *out = true;
+    else if (strcmp(s, "false") == 0)
+        *out = false;
+    else
+        return false;
+    return true;
+}
+
+bool
+config_load(Config *cfg, const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        LOG_ERR("cannot open config %s: %s", path, strerror(errno));
+        return false;
+    }
+    char line[512];
+    char section[64] = "";
+    int lineno = 0;
+    bool ok = true;
+    char kb_open[KEY_MAX];
+    memcpy(kb_open, cfg->kb_open, sizeof kb_open);
+
+    while (fgets(line, sizeof line, f)) {
+        lineno++;
+        size_t len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            LOG_ERR("%s:%d line too long (max %zu)", path, lineno, sizeof(line) - 2);
+            ok = false;
+            break;
+        }
+        char *p = line;
+        /* Notepad before Windows 10 1903 and PowerShell 5.1 save UTF-8 with a BOM. */
+        if (lineno == 1 && strncmp(p, "\xEF\xBB\xBF", 3) == 0)
+            p += 3;
+        p = ltrim(p);
+        rtrim(p);
+        if (*p == '\0' || *p == '#')
+            continue;
+        if (*p == '[') {
+            char *end = strchr(p + 1, ']');
+            if (!end) {
+                LOG_ERR("%s:%d malformed section header", path, lineno);
+                ok = false;
+                continue;
+            }
+            size_t slen = (size_t)(end - (p + 1));
+            if (slen >= sizeof section)
+                slen = sizeof(section) - 1;
+            memcpy(section, p + 1, slen);
+            section[slen] = '\0';
+            continue;
+        }
+        char *eq = strchr(p, '=');
+        if (!eq) {
+            LOG_WARN("%s:%d no '=' found, skipping", path, lineno);
+            continue;
+        }
+        *eq = '\0';
+        char *key = p;
+        char *val = ltrim(eq + 1);
+        rtrim(key);
+        if (*val != '"') {
+            char *hash = strchr(val, '#');
+            if (hash) {
+                *hash = '\0';
+                rtrim(val);
+            }
+        }
+        if (strcmp(section, "keybindings") == 0 && strcmp(key, "open") == 0) {
+            char tmp[KEY_MAX];
+            if (parse_string(val, tmp, sizeof tmp))
+                memcpy(kb_open, tmp, sizeof kb_open);
+            else
+                LOG_WARN("%s:%d invalid keybindings.open ignored", path, lineno);
+        } else if (strcmp(section, "general") == 0 && strcmp(key, "scroll_step") == 0) {
+            int v;
+            if (parse_int_strict(val, &v) && v >= 1 && v <= 64)
+                cfg->scroll_step = v;
+            else
+                LOG_WARN("%s:%d invalid general.scroll_step ignored", path, lineno);
+        } else if (strcmp(section, "general") == 0 &&
+                   (strcmp(key, "tray") == 0 || strcmp(key, "notify") == 0)) {
+            bool v;
+            if (parse_bool_strict(val, &v))
+                *(key[0] == 't' ? &cfg->tray : &cfg->notify) = v;
+            else
+                LOG_WARN("%s:%d invalid general.%s ignored (use true or false)", path, lineno, key);
+        } else if (strcmp(section, "general") == 0 && strcmp(key, "excluded_apps") == 0) {
+            /* Elements are TOML basic strings, so names written by config_quote
+               (escaped quotes, backslashes) read back unchanged. */
+            const char *q = val;
+            if (*q == '[') q++;
+            cfg->excluded_count = 0;
+            while (*q && *q != ']' && cfg->excluded_count < CURUK_EXCLUDED_MAX) {
+                while (*q && (*q == ' ' || *q == ',' || *q == '\t')) q++;
+                if (*q != '"') break;
+                char *slot = cfg->excluded_apps[cfg->excluded_count];
+                q = parse_string(q, slot, CURUK_APP_MAX);
+                if (!q) {
+                    LOG_WARN("%s:%d invalid general.excluded_apps entry ignored", path, lineno);
+                    break;
+                }
+                if (slot[0]) cfg->excluded_count++;
+            }
+        } else if (strcmp(section, "keybindings") == 0 &&
+                   (strcmp(key, "activate") == 0 || strcmp(key, "grid") == 0 ||
+                    strcmp(key, "grid_recursive") == 0 || strcmp(key, "hints") == 0 ||
+                    strcmp(key, "marks") == 0 || strcmp(key, "scroll") == 0 ||
+                    strcmp(key, "quit") == 0)) {
+            LOG_WARN("%s:%d retired keybindings.%s ignored; use keybindings.open",
+                     path, lineno, key);
+        }
+    }
+    fclose(f);
+    memcpy(cfg->kb_open, kb_open, sizeof cfg->kb_open);
+    return ok;
+}
+
+const char *
+config_default_path(void)
+{
+    static char buf[512];
+    int n;
+#if defined(_WIN32)
+    const char *appdata = getenv("APPDATA");
+    if (!appdata || !appdata[0]) return NULL;
+    n = snprintf(buf, sizeof buf, "%s\\Curuk\\curuk.toml", appdata);
+#elif defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    n = snprintf(buf, sizeof buf, "%s/Library/Application Support/curuk/curuk.toml", home);
+#else
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0]) {
+        n = snprintf(buf, sizeof buf, "%s/curuk/curuk.toml", xdg);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home) return NULL;
+        n = snprintf(buf, sizeof buf, "%s/.config/curuk/curuk.toml", home);
+    }
+#endif
+    return n >= 0 && (size_t)n < sizeof buf ? buf : NULL;
+}
+
+bool
+config_is_excluded_app(const Config *cfg, const char *app_name)
+{
+    if (!cfg || !app_name || !app_name[0])
+        return false;
+    /* A full path (Windows reports one) also matches its file name, so
+       "notepad.exe" works as well as "c:\\windows\\notepad.exe". */
+    const char *base = app_name;
+    for (const char *p = app_name; *p; p++)
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    for (int i = 0; i < cfg->excluded_count; i++)
+        if (strcasecmp(cfg->excluded_apps[i], app_name) == 0 ||
+            (base != app_name && *base && strcasecmp(cfg->excluded_apps[i], base) == 0))
+            return true;
+    return false;
+}
+
+bool
+config_quote(const char *src, char *dst, size_t dstsz)
+{
+    size_t i = 0;
+    if (!src || dstsz < 3)
+        return false;
+    dst[i++] = '"';
+    for (; *src; src++) {
+        char esc = 0;
+        unsigned char c = (unsigned char)*src;
+        if (c == '"' || c == '\\') esc = (char)c;
+        else if (c == '\n') esc = 'n';
+        else if (c == '\t') esc = 't';
+        else if (c < 0x20 || c == 0x7f) return false;
+        if (i + (esc ? 2 : 1) + 2 > dstsz)
+            return false;
+        if (esc) {
+            dst[i++] = '\\';
+            dst[i++] = esc;
+        } else {
+            dst[i++] = (char)c;
+        }
+    }
+    dst[i++] = '"';
+    dst[i] = '\0';
+    return true;
+}
+
+/* Grow-only text buffer for config_set. */
+typedef struct { char *p; size_t n, cap; bool bad; } Buf;
+
+static void
+buf_put(Buf *b, const char *s, size_t n)
+{
+    if (b->bad)
+        return;
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 1024;
+        while (cap < b->n + n + 1) cap *= 2;
+        char *p = realloc(b->p, cap);
+        if (!p) { b->bad = true; return; }
+        b->p = p;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+static void
+buf_line(Buf *b, const char *key, const char *value, const char *nl)
+{
+    buf_put(b, key, strlen(key));
+    buf_put(b, " = ", 3);
+    buf_put(b, value, strlen(value));
+    buf_put(b, nl, strlen(nl));
+}
+
+/* Create each missing directory above path (0700 on Unix). */
+static bool
+make_parent_dirs(const char *path)
+{
+    char dir[1024];
+    size_t len = strlen(path);
+    if (len >= sizeof dir)
+        return false;
+    memcpy(dir, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (dir[i] != '/' && dir[i] != '\\')
+            continue;
+        char c = dir[i];
+        dir[i] = '\0';
+#ifdef _WIN32
+        bool made = dir[i - 1] == ':' || _mkdir(dir) == 0 || errno == EEXIST;
+#else
+        bool made = mkdir(dir, 0700) == 0 || errno == EEXIST;
+#endif
+        dir[i] = c;
+        if (!made)
+            return false;
+    }
+    return true;
+}
+
+static bool
+replace_file(const char *tmp, const char *path)
+{
+#ifdef _WIN32
+    return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(tmp, path) == 0;
+#endif
+}
+
+bool
+config_set(const char *path, const char *section, const char *key, const char *value)
+{
+    if (!path || !path[0] || !section || !key || !value || strchr(value, '\n'))
+        return false;
+    Buf in = {0}, out = {0};
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char chunk[4096];
+        size_t n;
+        do {
+            n = fread(chunk, 1, sizeof chunk, f);
+            buf_put(&in, chunk, n);
+        } while (n == sizeof chunk);
+        bool err = ferror(f) != 0;
+        fclose(f);
+        if (err || in.bad || in.n > 256 * 1024) {
+            free(in.p);
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        return false;
+    }
+
+    /* Replace every key line in the section (the loader keeps the last one),
+       else insert after the section's last non-blank line, else append. */
+    bool in_section = false, seen_section = false, done = false;
+    size_t insert_at = 0;
+    const char *p = in.p ? in.p : "";
+    if (strncmp(p, "\xEF\xBB\xBF", 3) == 0) {
+        buf_put(&out, p, 3); /* keep the BOM the editor wrote */
+        p += 3;
+    }
+    /* Follow the file's line endings: Notepad before Windows 10 1809 shows a
+       bare LF as a box. New files get the platform's own. */
+    const char *first_nl = strchr(p, '\n');
+#ifdef _WIN32
+    const char *nl = first_nl && (first_nl == p || first_nl[-1] != '\r') ? "\n" : "\r\n";
+#else
+    const char *nl = first_nl && first_nl > p && first_nl[-1] == '\r' ? "\r\n" : "\n";
+#endif
+    size_t nl_len = strlen(nl);
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) + 1 : strlen(p);
+        const char *t = p;
+        while (t < p + len && (*t == ' ' || *t == '\t')) t++;
+        bool blank = t == p + len || *t == '\n' || *t == '\r' || *t == '#';
+        if (*t == '[') {
+            const char *end = memchr(t + 1, ']', (size_t)(p + len - t - 1));
+            in_section = end && (size_t)(end - t - 1) == strlen(section) &&
+                         memcmp(t + 1, section, strlen(section)) == 0;
+            if (in_section && !seen_section) {
+                seen_section = true;
+                buf_put(&out, p, len);
+                if (!eol) buf_put(&out, nl, nl_len);
+                insert_at = out.n;
+                p += len;
+                continue;
+            }
+        } else if (in_section && !blank) {
+            const char *eq = memchr(t, '=', (size_t)(p + len - t));
+            const char *k = eq;
+            while (k && k > t && (k[-1] == ' ' || k[-1] == '\t')) k--;
+            if (eq && (size_t)(k - t) == strlen(key) && memcmp(t, key, strlen(key)) == 0) {
+                buf_line(&out, key, value, nl);
+                done = true;
+                insert_at = out.n;
+                p += len;
+                continue;
+            }
+            buf_put(&out, p, len);
+            if (!eol) buf_put(&out, nl, nl_len);
+            if (seen_section && !done) insert_at = out.n;
+            p += len;
+            continue;
+        }
+        buf_put(&out, p, len);
+        if (!eol && len) buf_put(&out, nl, nl_len);
+        p += len;
+    }
+    if (!done && seen_section) {
+        Buf merged = {0};
+        buf_put(&merged, out.p ? out.p : "", insert_at);
+        buf_line(&merged, key, value, nl);
+        buf_put(&merged, out.p ? out.p + insert_at : "", out.n - insert_at);
+        free(out.p);
+        out = merged;
+    } else if (!done) {
+        if (out.n && out.p[out.n - 1] != '\n') buf_put(&out, nl, nl_len);
+        if (out.n) buf_put(&out, nl, nl_len);
+        buf_put(&out, "[", 1);
+        buf_put(&out, section, strlen(section));
+        buf_put(&out, "]", 1);
+        buf_put(&out, nl, nl_len);
+        buf_line(&out, key, value, nl);
+    }
+    free(in.p);
+    if (out.bad) {
+        free(out.p);
+        return false;
+    }
+
+    char tmp[1100];
+    int tn = snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    bool ok = tn > 0 && (size_t)tn < sizeof tmp && make_parent_dirs(path);
+    if (ok) {
+        f = fopen(tmp, "wb");
+        ok = f != NULL;
+    }
+    if (ok) {
+        ok = fwrite(out.p ? out.p : "", 1, out.n, f) == out.n && fflush(f) == 0;
+#ifdef _WIN32
+        ok = ok && _commit(_fileno(f)) == 0;
+#else
+        ok = ok && fsync(fileno(f)) == 0;
+#endif
+        ok = fclose(f) == 0 && ok;
+        /* Refuse to install a file the loader would reject. */
+        Config check;
+        config_defaults(&check);
+        ok = ok && config_load(&check, tmp) && replace_file(tmp, path);
+        if (!ok)
+            remove(tmp);
+    }
+    free(out.p);
+    if (!ok)
+        LOG_ERR("cannot write config %s: %s", path, strerror(errno));
+    return ok;
+}

@@ -1,0 +1,715 @@
+/*
+ * platform/linux/x11/x11.c - Linux/BSD X11 backend
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "curuk.h"
+#include "config.h"
+#include "ipc.h"
+#include "log.h"
+#include "panel.h"
+#include "platform_draw.h"
+#include "../platform.h"
+#include "../shell_xdg.h"
+#include "shell.h"
+
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/XTest.h>
+#include <X11/extensions/Xinerama.h>
+#include <X11/extensions/shape.h>
+#include <cairo.h>
+#include <cairo-xlib.h>
+
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <strings.h>
+
+static Display *dpy;
+static int screen;
+static Window root;
+static Window overlay;
+static cairo_surface_t *surface;
+static cairo_t *cr;
+static int width, height;
+static bool running = true;
+static bool grabbed;
+static KeyCode open_keycode;
+static unsigned open_modmask;
+static void (*open_cb)(void *);
+static void *open_ud;
+static int grab_failed;
+
+static void x11_mouse_position(Point *p);
+static void x11_screen_bounds(Point at, Rect *r);
+
+static int
+x_error_default(Display *d, XErrorEvent *ev)
+{
+    char buf[128];
+    XGetErrorText(d, ev->error_code, buf, sizeof buf);
+    LOG_WARN("X error: %s (request %u)", buf, ev->request_code);
+    return 0;
+}
+
+static void
+set_argb(cairo_t *c, uint32_t argb)
+{
+    cairo_set_source_rgba(c,
+        ((argb >> 16) & 0xFF) / 255.0, ((argb >> 8) & 0xFF) / 255.0,
+        (argb & 0xFF) / 255.0, ((argb >> 24) & 0xFF) / 255.0);
+}
+
+/* Without a compositor alpha is ignored and the overlay would hide the screen,
+   so the window is shaped to the marks: a first panel_draw() pass collects
+   their boxes, a second one paints. */
+static bool composited = true;
+static XRectangle marks[96];
+static int mark_count = -1; /* -1: painting, not collecting */
+
+static void add_mark(double x0, double y0, double x1, double y1)
+{
+    if (mark_count >= (int)(sizeof marks / sizeof *marks)) return;
+    short x = (short)floor(x0), y = (short)floor(y0);
+    marks[mark_count++] = (XRectangle){ x, y, (unsigned short)(ceil(x1) - x),
+                                        (unsigned short)(ceil(y1) - y) };
+}
+
+static void x11_fill(Rect r, uint32_t a)
+{
+    if (!cr) return;
+    if (mark_count >= 0) { add_mark(r.x, r.y, r.x + r.w, r.y + r.h); return; }
+    set_argb(cr, a);
+    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+    cairo_fill(cr);
+}
+
+static void x11_rect(Rect r, uint32_t a, double line)
+{
+    if (!cr) return;
+    if (mark_count >= 0) {
+        double h = line / 2, x1 = r.x + r.w, y1 = r.y + r.h;
+        add_mark(r.x - h, r.y - h, x1 + h, r.y + h);
+        add_mark(r.x - h, y1 - h, x1 + h, y1 + h);
+        add_mark(r.x - h, r.y - h, r.x + h, y1 + h);
+        add_mark(x1 - h, r.y - h, x1 + h, y1 + h);
+        return;
+    }
+    set_argb(cr, a);
+    cairo_set_line_width(cr, line);
+    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+    cairo_stroke(cr);
+}
+
+static void x11_text(double x, double y, const char *text, uint32_t a, double size)
+{
+    if (!cr || mark_count >= 0) return; /* text sits on a filled label */
+    set_argb(cr, a);
+    cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, size);
+    cairo_move_to(cr, x, y);
+    cairo_show_text(cr, text);
+}
+
+static Visual *argb_visual(Colormap *cmap_out)
+{
+    XVisualInfo vinfo;
+    if (XMatchVisualInfo(dpy, screen, 32, TrueColor, &vinfo)) {
+        *cmap_out = XCreateColormap(dpy, root, vinfo.visual, AllocNone);
+        return vinfo.visual;
+    }
+    *cmap_out = DefaultColormap(dpy, screen);
+    return DefaultVisual(dpy, screen);
+}
+
+static void overlay_create(void)
+{
+    Colormap cmap;
+    Visual *vis = argb_visual(&cmap);
+    width = DisplayWidth(dpy, screen);
+    height = DisplayHeight(dpy, screen);
+    XSetWindowAttributes attrs;
+    attrs.colormap = cmap;
+    attrs.border_pixel = 0;
+    attrs.background_pixel = 0;
+    attrs.override_redirect = True;
+    attrs.event_mask = ExposureMask;
+    unsigned long mask = CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask;
+    overlay = XCreateWindow(dpy, root, 0, 0, (unsigned)width, (unsigned)height,
+                            0, 32, InputOutput, vis, mask, &attrs);
+    Atom state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    Atom above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
+    Atom type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    Atom notif = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_NOTIFICATION", False);
+    XChangeProperty(dpy, overlay, state, XA_ATOM, 32, PropModeReplace, (unsigned char *)&above, 1);
+    XChangeProperty(dpy, overlay, type, XA_ATOM, 32, PropModeReplace, (unsigned char *)&notif, 1);
+    XShapeCombineRectangles(dpy, overlay, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
+    surface = cairo_xlib_surface_create(dpy, overlay, vis, width, height);
+    cr = cairo_create(surface);
+    XSync(dpy, False);
+}
+
+/* Last display rect from the core; Expose redraws reuse it. */
+static Rect panel_screen;
+
+static void overlay_draw(void)
+{
+    if (!overlay || !cr) return;
+    if (!composited) {
+        mark_count = 0;
+        panel_draw(panel_screen);
+        XShapeCombineRectangles(dpy, overlay, ShapeBounding, 0, 0, marks, mark_count, ShapeSet, Unsorted);
+        mark_count = -1;
+    }
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    x11_fill(panel_screen, (uint32_t)PANEL_SCRIM_ALPHA << 24);
+    panel_draw(panel_screen);
+    cairo_surface_flush(surface);
+    XFlush(dpy);
+}
+
+static void x11_panel_acquire(void)
+{
+    if (grabbed) return;
+    int ret = XGrabKeyboard(dpy, root, False, GrabModeAsync, GrabModeAsync, CurrentTime);
+    if (ret == GrabSuccess)
+        grabbed = true;
+    else
+        LOG_WARN("XGrabKeyboard failed: %d", ret);
+}
+
+static void x11_panel_release(void)
+{
+    if (!grabbed) return;
+    XUngrabKeyboard(dpy, CurrentTime);
+    grabbed = false;
+}
+
+static void x11_panel_show(Rect bounds)
+{
+    panel_screen = bounds;
+    if (!overlay) overlay_create();
+    char cm[32];
+    snprintf(cm, sizeof cm, "_NET_WM_CM_S%d", screen);
+    composited = XGetSelectionOwner(dpy, XInternAtom(dpy, cm, False)) != None;
+    if (composited)
+        XShapeCombineMask(dpy, overlay, ShapeBounding, 0, 0, None, ShapeSet);
+    XMapRaised(dpy, overlay);
+    XRaiseWindow(dpy, overlay);
+    overlay_draw();
+    XFlush(dpy);
+}
+
+static void x11_panel_hide(void)
+{
+    if (overlay) XUnmapWindow(dpy, overlay);
+    XFlush(dpy);
+}
+
+static void x11_panel_draw(Rect rect)
+{
+    panel_screen = rect;
+    overlay_draw();
+}
+
+static bool x11_panel_frontmost(void)
+{
+    return grabbed;
+}
+
+static void x11_screen_bounds(Point at, Rect *r)
+{
+    if (!r) return;
+    if (XineramaIsActive(dpy)) {
+        int count = 0;
+        XineramaScreenInfo *screens = XineramaQueryScreens(dpy, &count);
+        if (screens && count > 0) {
+            int pick = 0;
+            double best = -1;
+            for (int i = 0; i < count; i++) {
+                double x0 = screens[i].x_org, x1 = x0 + screens[i].width;
+                double y0 = screens[i].y_org, y1 = y0 + screens[i].height;
+                double dx = at.x < x0 ? x0 - at.x : at.x >= x1 ? at.x - x1 + 1 : 0;
+                double dy = at.y < y0 ? y0 - at.y : at.y >= y1 ? at.y - y1 + 1 : 0;
+                if (best < 0 || dx * dx + dy * dy < best) { best = dx * dx + dy * dy; pick = i; }
+            }
+            *r = (Rect){ screens[pick].x_org, screens[pick].y_org,
+                         screens[pick].width, screens[pick].height };
+            XFree(screens);
+            return;
+        }
+        if (screens) XFree(screens);
+    }
+    *r = (Rect){ 0, 0, DisplayWidth(dpy, screen), DisplayHeight(dpy, screen) };
+}
+
+static int x11_screens(Rect *out, int max)
+{
+    int count = 0, n = 0;
+    XineramaScreenInfo *heads = XineramaIsActive(dpy) ? XineramaQueryScreens(dpy, &count) : NULL;
+    for (; heads && n < count && n < max; n++)
+        out[n] = (Rect){ heads[n].x_org, heads[n].y_org, heads[n].width, heads[n].height };
+    if (heads) XFree(heads);
+    return n;
+}
+
+static void x11_mouse_move(double x, double y)
+{
+    XTestFakeMotionEvent(dpy, screen, (int)x, (int)y, 0);
+    XFlush(dpy);
+}
+
+static void x11_mouse_position(Point *p)
+{
+    Window rr, child;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned mask = 0;
+    if (!p) return;
+    if (!XQueryPointer(dpy, root, &rr, &child, &rx, &ry, &wx, &wy, &mask))
+        *p = (Point){ 0, 0 };
+    else
+        *p = (Point){ rx, ry };
+}
+
+static unsigned int xtest_button(MouseBtn b)
+{
+    switch (b) {
+    case MOUSE_RIGHT: return Button3;
+    case MOUSE_MIDDLE: return Button2;
+    default: return Button1;
+    }
+}
+
+static void x11_mouse_click(MouseBtn b, double x, double y)
+{
+    unsigned int button = xtest_button(b);
+    XTestFakeMotionEvent(dpy, screen, (int)x, (int)y, 0);
+    XTestFakeButtonEvent(dpy, button, True, 0);
+    XTestFakeButtonEvent(dpy, button, False, 0);
+    XFlush(dpy);
+}
+
+static void x11_mouse_dclick(double x, double y)
+{
+    XTestFakeMotionEvent(dpy, screen, (int)x, (int)y, 0);
+    for (int i = 0; i < 2; i++) {
+        XTestFakeButtonEvent(dpy, Button1, True, 0);
+        XTestFakeButtonEvent(dpy, Button1, False, 0);
+    }
+    XFlush(dpy);
+}
+
+static bool x11_mouse_drag(double x0, double y0, double x1, double y1)
+{
+    bool ok = XTestFakeMotionEvent(dpy, screen, (int)x0, (int)y0, 0);
+    bool pressed = ok && XTestFakeButtonEvent(dpy, Button1, True, 0);
+    if (pressed && !XTestFakeMotionEvent(dpy, screen, (int)x1, (int)y1, 0))
+        ok = false;
+    XFlush(dpy);
+    /* Release whenever the press may have been sent, including after a
+       mid-way failure, so the button is never left down. */
+    if (pressed) {
+        if (!XTestFakeButtonEvent(dpy, Button1, False, 0))
+            ok = false;
+        XFlush(dpy);
+    }
+    return ok;
+}
+
+static void x11_mouse_scroll(double dx, double dy)
+{
+    int ny = (int)dy, nx = (int)dx;
+    for (int i = 0; i < ny; i++) {
+        XTestFakeButtonEvent(dpy, Button5, True, 0);
+        XTestFakeButtonEvent(dpy, Button5, False, 0);
+    }
+    for (int i = 0; i > ny; i--) {
+        XTestFakeButtonEvent(dpy, Button4, True, 0);
+        XTestFakeButtonEvent(dpy, Button4, False, 0);
+    }
+    for (int i = 0; i < nx; i++) {
+        XTestFakeButtonEvent(dpy, 7u, True, 0);
+        XTestFakeButtonEvent(dpy, 7u, False, 0);
+    }
+    for (int i = 0; i > nx; i--) {
+        XTestFakeButtonEvent(dpy, 6u, True, 0);
+        XTestFakeButtonEvent(dpy, 6u, False, 0);
+    }
+    XFlush(dpy);
+}
+
+static int
+x11_error_grab(Display *d, XErrorEvent *ev)
+{
+    (void)d;
+    if (ev->error_code == BadAccess)
+        grab_failed = 1;
+    return 0;
+}
+
+static bool
+parse_open_key(const char *keys, unsigned *mods_out, KeyCode *code_out)
+{
+    unsigned mods = 0;
+    const char *last_plus = strrchr(keys, '+');
+    const char *key_part = last_plus ? last_plus + 1 : keys;
+    const char *p = keys;
+    while (p < key_part) {
+        const char *end = strchr(p, '+');
+        if (!end || end >= key_part)
+            break;
+        size_t tlen = (size_t)(end - p);
+        char tok[KEY_MAX];
+        if (tlen >= sizeof tok) tlen = sizeof tok - 1;
+        memcpy(tok, p, tlen);
+        tok[tlen] = '\0';
+        if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0) mods |= ControlMask;
+        else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0) mods |= Mod1Mask;
+        else if (strcasecmp(tok, "shift") == 0) mods |= ShiftMask;
+        else if (strcasecmp(tok, "super") == 0 || strcasecmp(tok, "cmd") == 0 ||
+                 strcasecmp(tok, "win") == 0) mods |= Mod4Mask;
+        p = end + 1;
+    }
+    KeySym ks;
+    if (strcasecmp(key_part, "return") == 0 || strcasecmp(key_part, "enter") == 0) ks = XK_Return;
+    else if (strcasecmp(key_part, "escape") == 0) ks = XK_Escape;
+    else if (strcasecmp(key_part, "space") == 0) ks = XK_space;
+    else if (strcasecmp(key_part, "tab") == 0) ks = XK_Tab;
+    else if (strcasecmp(key_part, "backspace") == 0 || strcasecmp(key_part, "delete") == 0) ks = XK_BackSpace;
+    else if (strcasecmp(key_part, "up") == 0) ks = XK_Up;
+    else if (strcasecmp(key_part, "down") == 0) ks = XK_Down;
+    else if (strcasecmp(key_part, "left") == 0) ks = XK_Left;
+    else if (strcasecmp(key_part, "right") == 0) ks = XK_Right;
+    else ks = XStringToKeysym(key_part);
+    /* Punctuation keysyms are named ("semicolon") but equal their ASCII code. */
+    if (ks == NoSymbol && key_part[0] > 0x20 && key_part[0] < 0x7f && !key_part[1])
+        ks = (KeySym)key_part[0];
+    if (ks == NoSymbol) {
+        char lower[2] = { (char)(key_part[0] | 0x20), '\0' };
+        ks = XStringToKeysym(lower);
+    }
+    if (ks == NoSymbol)
+        return false;
+    KeyCode kc = XKeysymToKeycode(dpy, ks);
+    if (!kc)
+        return false;
+    *mods_out = mods;
+    *code_out = kc;
+    return true;
+}
+
+static bool
+x11_hotkey_register(const char *keys, void (*cb)(void *), void *ud)
+{
+    if (!keys || !keys[0] || !cb)
+        return false;
+    unsigned mods = 0;
+    KeyCode kc = 0;
+    if (!parse_open_key(keys, &mods, &kc))
+        return false;
+    static const unsigned extras[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
+    XSync(dpy, False);
+    grab_failed = 0;
+    XSetErrorHandler(x11_error_grab);
+    for (int i = 0; i < 4; i++)
+        XGrabKey(dpy, kc, mods | extras[i], root, True, GrabModeAsync, GrabModeAsync);
+    XSync(dpy, False);
+    XSetErrorHandler(x_error_default);
+    if (grab_failed) {
+        for (int i = 0; i < 4; i++)
+            XUngrabKey(dpy, kc, mods | extras[i], root);
+        return false;
+    }
+    open_keycode = kc;
+    open_modmask = mods;
+    open_cb = cb;
+    open_ud = ud;
+    return true;
+}
+
+static void
+x11_hotkey_unregister_all(void)
+{
+    if (!open_keycode) return;
+    static const unsigned extras[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
+    for (int i = 0; i < 4; i++)
+        XUngrabKey(dpy, open_keycode, open_modmask | extras[i], root);
+    open_keycode = 0;
+    open_cb = NULL;
+}
+
+static void x11_open_callback(void *ud);
+
+/* On failure no key is bound; the caller rebinds the old one. */
+static bool
+x11_rebind(const char *keys)
+{
+    x11_hotkey_unregister_all();
+    return !keys[0] || x11_hotkey_register(keys, x11_open_callback, NULL);
+}
+
+static bool x11_panel_scope(CurukScope *scope)
+{
+    if (!scope) return false;
+    memset(scope, 0, sizeof *scope);
+    Atom active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", True);
+    Window window = None;
+    if (active != None) {
+        Atom actual;
+        int format;
+        unsigned long count, remaining;
+        unsigned char *value = NULL;
+        if (XGetWindowProperty(dpy, root, active, 0, 1, False, XA_WINDOW, &actual, &format,
+                               &count, &remaining, &value) == Success &&
+            actual == XA_WINDOW && format == 32 && count == 1 && value)
+            window = *(Window *)value;
+        if (value) XFree(value);
+    }
+    if (!window) {
+        int revert;
+        XGetInputFocus(dpy, &window, &revert);
+        if (window == PointerRoot || window == None || window == root)
+            return false;
+    }
+    XClassHint hint = {0};
+    if (!XGetClassHint(dpy, window, &hint)) {
+        for (int i = 0; i < 12 && window != None && window != root; i++) {
+            if (XGetClassHint(dpy, window, &hint)) break;
+            Window rr, parent, *children = NULL;
+            unsigned count = 0;
+            if (!XQueryTree(dpy, window, &rr, &parent, &children, &count)) {
+                window = None;
+                break;
+            }
+            if (children) XFree(children);
+            window = parent;
+        }
+    }
+    const char *name = hint.res_class ? hint.res_class : hint.res_name;
+    scope->excluded = config_is_excluded_app(&g_cfg, name);
+    int n = name && !scope->excluded
+        ? snprintf(scope->app, sizeof scope->app, "x11:%s", name) : -1;
+    if (hint.res_name) XFree(hint.res_name);
+    if (hint.res_class) XFree(hint.res_class);
+    if (n <= 0 || (size_t)n >= sizeof scope->app)
+        return false;
+    XWindowAttributes attrs;
+    int x = 0, y = 0;
+    Window child;
+    if (!XGetWindowAttributes(dpy, window, &attrs) || attrs.map_state != IsViewable ||
+        !XTranslateCoordinates(dpy, window, root, 0, 0, &x, &y, &child))
+        return false;
+    scope->x = x;
+    scope->y = y;
+    scope->w = attrs.width;
+    scope->h = attrs.height;
+    scope->identity = window;
+    scope->pid = 0;
+    Atom pid_atom = XInternAtom(dpy, "_NET_WM_PID", True);
+    if (pid_atom != None) {
+        Atom actual;
+        int format;
+        unsigned long count, remaining;
+        unsigned char *value = NULL;
+        if (XGetWindowProperty(dpy, window, pid_atom, 0, 1, False, XA_CARDINAL,
+                               &actual, &format, &count, &remaining, &value) == Success &&
+            format == 32 && count == 1 && value)
+            scope->pid = (unsigned long)*(unsigned long *)value;
+        if (value) XFree(value);
+    }
+    /* _NET_WM_PID is optional: pid 0 is accepted with the stable window id. */
+    return true;
+}
+
+static void x11_quit(void) { running = false; }
+
+static int xkey_to_panel(KeySym ks, unsigned int state)
+{
+    switch (ks) {
+    case XK_Escape: return 27;
+    case XK_Return: case XK_KP_Enter: return '\r';
+    case XK_BackSpace: case XK_Delete: return 127;
+    case XK_Tab: case XK_ISO_Left_Tab: return '\t';
+    case XK_Up: return 0x81;
+    case XK_Down: return 0x82;
+    case XK_Left: return 0x83;
+    case XK_Right: return 0x84;
+    case XK_space: case XK_KP_Space: return ' ';
+    default: break;
+    }
+    if (ks >= XK_a && ks <= XK_z) {
+        bool shift = (state & ShiftMask) != 0;
+        return shift ? (int)(ks - XK_a + 'A') : (int)(ks - XK_a + 'a');
+    }
+    if (ks >= XK_A && ks <= XK_Z) return (int)(ks - XK_A + 'A');
+    if (ks >= XK_0 && ks <= XK_9) return (int)(ks - XK_0 + '0');
+    if (ks >= XK_KP_0 && ks <= XK_KP_9) return (int)(ks - XK_KP_0 + '0');
+    return 0;
+}
+
+static void dispatch_xevent(XEvent *ev)
+{
+    switch (ev->type) {
+    case KeyPress: {
+        if (open_cb && ev->xkey.keycode == open_keycode &&
+            (ev->xkey.state & ~(LockMask | Mod2Mask)) == open_modmask) {
+            open_cb(open_ud);
+            break;
+        }
+        if (g_mode != MODE_PANEL) break;
+        KeySym ks;
+        char text[8];
+        XLookupString(&ev->xkey, text, sizeof text, &ks, NULL);
+        int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask));
+        if (key) panel_key(key);
+        break;
+    }
+    case Expose:
+        if (ev->xexpose.count == 0) overlay_draw();
+        break;
+    default: break;
+    }
+}
+
+static void x11_run(void);
+
+static void
+x11_open_callback(void *ud)
+{
+    (void)ud;
+    panel_open();
+}
+
+
+static struct platform_ops x11_ops = {
+    .mouse_move = x11_mouse_move,
+    .mouse_position = x11_mouse_position,
+    .mouse_click = x11_mouse_click,
+    .mouse_dclick = x11_mouse_dclick,
+    .mouse_scroll = x11_mouse_scroll,
+    .mouse_drag = x11_mouse_drag,
+    .hotkey_register = x11_hotkey_register,
+    .hotkey_unregister_all = x11_hotkey_unregister_all,
+    .panel_acquire = x11_panel_acquire,
+    .panel_release = x11_panel_release,
+    .panel_show = x11_panel_show,
+    .panel_hide = x11_panel_hide,
+    .panel_draw = x11_panel_draw,
+    .panel_frontmost = x11_panel_frontmost,
+    .panel_scope = x11_panel_scope,
+    .run = x11_run,
+    .quit = x11_quit,
+    .screen_bounds = x11_screen_bounds,
+    .screens = x11_screens,
+    .rebind = x11_rebind,
+    .notify = xdg_shell_notify,
+    .tray_show = xdg_shell_tray_show,
+};
+
+static void x11_run(void)
+{
+    int xfd = ConnectionNumber(dpy);
+    int ipcfd = ipc_server_fd();
+    struct pollfd fds[2] = { { -1, 0, 0 }, { -1, 0, 0 } };
+    int nfds = 1;
+    fds[0].fd = xfd;
+    fds[0].events = POLLIN;
+    fds[1].fd = -1;
+    if (ipcfd >= 0) {
+        fds[1].fd = ipcfd;
+        fds[1].events = POLLIN;
+        nfds = 2;
+    }
+    while (running) {
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            dispatch_xevent(&ev);
+        }
+        int ret = poll(fds, (nfds_t)nfds, -1);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            LOG_ERR("poll: %s", strerror(errno));
+            break;
+        }
+        if (fds[0].revents & POLLIN) {
+            XEvent ev;
+            while (XPending(dpy)) {
+                XNextEvent(dpy, &ev);
+                dispatch_xevent(&ev);
+            }
+        }
+        if (nfds > 1 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))
+            ipc_dispatch();
+    }
+}
+
+void platform_init_x11(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dpy = XOpenDisplay(NULL);
+    if (!dpy) {
+        fprintf(stderr, "curuk: cannot open display '%s'\n",
+                getenv("DISPLAY") ? getenv("DISPLAY") : "(none)");
+        exit(1);
+    }
+    XSetErrorHandler(x_error_default);
+    screen = DefaultScreen(dpy);
+    root = RootWindow(dpy, screen);
+    int ev, err, maj, min;
+    if (!XTestQueryExtension(dpy, &ev, &err, &maj, &min)) {
+        fprintf(stderr, "curuk: XTest extension not available\n");
+        exit(1);
+    }
+    int shape_ev, shape_err;
+    if (!XShapeQueryExtension(dpy, &shape_ev, &shape_err))
+        LOG_WARN("XShape extension not available");
+    g_ops = &x11_ops;
+    platform_draw_set(x11_fill, x11_rect, x11_text);
+    {
+        /* X11 coordinates are device pixels; Xft.dpi is the desktop's HiDPI knob. */
+        const char *dpi = XGetDefault(dpy, "Xft", "dpi");
+        if (dpi) {
+            platform_draw_set_scale(atof(dpi) / 96.0);
+            LOG_INFO("Xft.dpi %s: grid labels scaled %.2fx", dpi, platform_draw_scale());
+        }
+    }
+    if (!g_cfg.kb_open[0]) {
+        LOG_WARN("keybindings.open is empty — daemon hotkey disabled; use `curuk panel`");
+    } else if (!x11_hotkey_register(g_cfg.kb_open, x11_open_callback, NULL)) {
+        LOG_WARN("could not register X11 open hotkey '%s' (already grabbed or unknown); "
+                 "use `curuk panel` or change [keybindings] open", g_cfg.kb_open);
+    }
+    if (!g_cfg.kb_open[0] || !open_keycode)
+        LOG_INFO("curuk %s ready (Linux/X11) — open via `curuk panel`", CURUK_VERSION);
+    else
+        LOG_INFO("curuk %s ready (Linux/X11) — open hotkey: %s, or `curuk panel`",
+                 CURUK_VERSION, g_cfg.kb_open);
+    xdg_shell_start();
+    if (g_cfg.kb_open[0] && !open_keycode)
+        curuk_notify("Curuk hotkey unavailable", "Another app holds it. Change it in Curuk Settings.");
+    x11_run();
+    xdg_shell_stop();
+    x11_hotkey_unregister_all();
+    if (cr) { cairo_destroy(cr); cr = NULL; }
+    if (surface) { cairo_surface_destroy(surface); surface = NULL; }
+    if (overlay) { XDestroyWindow(dpy, overlay); overlay = 0; }
+    XCloseDisplay(dpy);
+}
+
+#ifndef CURUK_LINUX_DISPATCH
+void platform_init(int argc, char **argv)
+{
+    platform_init_x11(argc, argv);
+}
+#endif

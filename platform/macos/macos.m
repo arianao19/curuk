@@ -1,0 +1,702 @@
+/*
+ * platform/macos/macos.m - macOS platform implementation
+ */
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreText/CoreText.h>
+
+#include "curuk.h"
+#include "ipc.h"
+#include "log.h"
+#include "macos_hints.h"
+#include "macos_hotkey.h"
+#include "macos_shell.h"
+#include "panel.h"
+#include "platform_draw.h"
+#include "shell.h"
+
+#include <stdlib.h>
+
+static void macos_mouse_move(double x, double y);
+static void macos_mouse_position(Point *p);
+static void macos_mouse_click(MouseBtn btn, double x, double y);
+static void macos_mouse_dclick(double x, double y);
+static void macos_mouse_scroll(double dx, double dy);
+static bool macos_mouse_drag(double x0, double y0, double x1, double y1);
+static void macos_panel_acquire(void);
+static void macos_panel_release(void);
+static void macos_panel_show(Rect screen);
+static void macos_panel_hide(void);
+static void macos_panel_draw(Rect screen);
+static bool macos_panel_frontmost(void);
+static bool macos_panel_scope(CurukScope *scope);
+static bool macos_hotkey_register(const char *keys, void (*cb)(void *), void *ud);
+static void macos_hotkey_unregister_all(void);
+static void macos_run(void);
+static void macos_quit(void);
+static void macos_screen_bounds(Point at, Rect *r);
+static int macos_screens(Rect *out, int max);
+static void macos_cleanup(void);
+static void macos_overlay_show(Rect screen);
+static void macos_overlay_hide(void);
+static bool macos_rebind(const char *keys);
+
+static const struct platform_ops macos_ops = {
+    .mouse_move              = macos_mouse_move,
+    .mouse_position          = macos_mouse_position,
+    .mouse_click             = macos_mouse_click,
+    .mouse_dclick            = macos_mouse_dclick,
+    .mouse_scroll            = macos_mouse_scroll,
+    .mouse_drag              = macos_mouse_drag,
+    .panel_acquire           = macos_panel_acquire,
+    .panel_release           = macos_panel_release,
+    .panel_show              = macos_panel_show,
+    .panel_hide              = macos_panel_hide,
+    .panel_draw              = macos_panel_draw,
+    .panel_frontmost         = macos_panel_frontmost,
+    .panel_scope             = macos_panel_scope,
+    .hotkey_register         = macos_hotkey_register,
+    .hotkey_unregister_all   = macos_hotkey_unregister_all,
+    .run                     = macos_run,
+    .quit                    = macos_quit,
+    .screen_bounds           = macos_screen_bounds,
+    .screens                 = macos_screens,
+    .rebind                  = macos_rebind,
+    .notify                  = macos_shell_notify,
+    .tray_show               = macos_shell_tray_show,
+};
+
+static CGContextRef g_draw_ctx = NULL;
+static NSRect g_overlay_frame = {{0, 0}, {0, 0}};
+static Rect g_panel_screen = {0, 0, 0, 0};
+
+static double
+screen_top(NSRect frame)
+{
+    NSScreen *primary = [[NSScreen screens] objectAtIndex:0];
+    return NSMaxY(primary.frame) - NSMaxY(frame);
+}
+
+static void
+argb_to_rgba(uint32_t argb, double *r, double *g, double *b, double *a)
+{
+    *a = ((argb >> 24) & 0xFF) / 255.0;
+    *r = ((argb >> 16) & 0xFF) / 255.0;
+    *g = ((argb >>  8) & 0xFF) / 255.0;
+    *b = ((argb >>  0) & 0xFF) / 255.0;
+}
+
+static void
+macos_draw_fill_rect(Rect r, uint32_t argb)
+{
+    if (!g_draw_ctx) return;
+    double rv, gv, bv, av;
+    argb_to_rgba(argb, &rv, &gv, &bv, &av);
+    CGContextSetRGBFillColor(g_draw_ctx, rv, gv, bv, av);
+    CGContextFillRect(g_draw_ctx, CGRectMake(r.x, r.y, r.w, r.h));
+}
+
+static void
+macos_draw_rect(Rect r, uint32_t argb, double line_width)
+{
+    if (!g_draw_ctx) return;
+    double rv, gv, bv, av;
+    argb_to_rgba(argb, &rv, &gv, &bv, &av);
+    CGContextSetRGBStrokeColor(g_draw_ctx, rv, gv, bv, av);
+    CGContextSetLineWidth(g_draw_ctx, line_width);
+    CGContextStrokeRect(g_draw_ctx, CGRectMake(r.x, r.y, r.w, r.h));
+}
+
+static void
+macos_draw_text(double x, double y, const char *text,
+                uint32_t argb, double font_size)
+{
+    if (!g_draw_ctx) return;
+    double rv, gv, bv, av;
+    argb_to_rgba(argb, &rv, &gv, &bv, &av);
+
+    CGContextSaveGState(g_draw_ctx);
+    CGContextTranslateCTM(g_draw_ctx, x, y);
+    CGContextScaleCTM(g_draw_ctx, 1.0, -1.0);
+
+    CFStringRef cftext = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+    CTFontRef font = CTFontCreateWithName(CFSTR("Menlo"), font_size, NULL);
+    const CGFloat components[] = { rv, gv, bv, av };
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorRef color = CGColorCreate(space, components);
+    CGColorSpaceRelease(space);
+    CFStringRef keys[] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+    CFTypeRef vals[] = { font, color };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, (const void **)keys,
+        (const void **)vals, 2, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef astr = CFAttributedStringCreate(NULL, cftext, attrs);
+    CTLineRef line = CTLineCreateWithAttributedString(astr);
+
+    CGContextSetTextPosition(g_draw_ctx, 0, 0);
+    CTLineDraw(line, g_draw_ctx);
+
+    CFRelease(line);
+    CFRelease(astr);
+    CFRelease(attrs);
+    CGColorRelease(color);
+    CFRelease(font);
+    CFRelease(cftext);
+    CGContextRestoreGState(g_draw_ctx);
+}
+
+@interface CurukOverlayView : NSView
+@end
+
+@implementation CurukOverlayView
+- (BOOL)isOpaque { return NO; }
+- (BOOL)acceptsFirstResponder { return NO; }
+- (void)drawRect:(NSRect)dirtyRect
+{
+    (void)dirtyRect;
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101000
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+#else
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGContextRef ctx = [[NSGraphicsContext currentContext] graphicsPort];
+#pragma clang diagnostic pop
+#endif
+    NSRect bounds = self.bounds;
+    CGContextTranslateCTM(ctx, 0, bounds.size.height);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextTranslateCTM(ctx, -g_overlay_frame.origin.x, -screen_top(g_overlay_frame));
+    CGContextClearRect(ctx, CGRectMake(0, 0, bounds.size.width, bounds.size.height));
+    g_draw_ctx = ctx;
+    panel_draw(g_panel_screen);
+    g_draw_ctx = NULL;
+}
+@end
+
+static NSWindow *g_overlay_win = nil;
+static CurukOverlayView *g_overlay_view = nil;
+static CFMachPortRef g_event_tap = NULL;
+static CFFileDescriptorRef g_ipc_fdref = NULL;
+static CFRunLoopSourceRef g_ipc_src = NULL;
+static bool g_frontmost = false;
+
+static void
+overlay_create(void)
+{
+    NSRect frame = g_overlay_frame;
+    g_overlay_win = [[NSWindow alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    [g_overlay_win setReleasedWhenClosed:NO];
+    [g_overlay_win setOpaque:NO];
+    /* Blended by the window server: filling it in drawRect costs ~25 ms of CPU
+       per open at 5K. */
+    [g_overlay_win setBackgroundColor:[NSColor colorWithCalibratedWhite:0 alpha:PANEL_SCRIM_ALPHA / 255.0]];
+    [g_overlay_win setLevel:NSScreenSaverWindowLevel];
+    [g_overlay_win setIgnoresMouseEvents:YES];
+    [g_overlay_win setCollectionBehavior:
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorStationary |
+        NSWindowCollectionBehaviorIgnoresCycle];
+    [g_overlay_win setHasShadow:NO];
+    g_overlay_view = [[CurukOverlayView alloc] initWithFrame:frame];
+    g_overlay_view.wantsLayer = YES;
+    g_overlay_win.contentView = g_overlay_view;
+}
+
+/* A hidden window keeps its full-screen IOSurfaces (≈140 MB on Retina), so
+   drop it; recreating on open is cheaper than holding that while idle. */
+static void
+overlay_destroy(void)
+{
+    [g_overlay_win close];
+    [g_overlay_win release];
+    g_overlay_win = nil;
+    [g_overlay_view release];
+    g_overlay_view = nil;
+}
+
+static void
+macos_overlay_show(Rect screen)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        /* Panel rects are top-left global (CG); Cocoa frames are bottom-left. */
+        NSScreen *primary = [[NSScreen screens] objectAtIndex:0];
+        g_overlay_frame = NSMakeRect(screen.x, NSMaxY(primary.frame) - screen.y - screen.h,
+                                     screen.w, screen.h);
+        if (!g_overlay_win)
+            overlay_create();
+        [g_overlay_win setFrame:g_overlay_frame display:YES];
+        [g_overlay_view setFrame:g_overlay_win.contentView.bounds];
+        [g_overlay_win orderFront:nil];
+        [g_overlay_win setIgnoresMouseEvents:YES];
+        g_frontmost = true;
+        [g_overlay_view setNeedsDisplay:YES];
+    });
+}
+
+static void
+macos_overlay_hide(void)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_frontmost = false;
+        overlay_destroy();
+    });
+}
+
+static void
+macos_screen_bounds(Point at, Rect *r)
+{
+    NSScreen *primary = [[NSScreen screens] objectAtIndex:0];
+    NSPoint pt = NSMakePoint(at.x, NSMaxY(primary.frame) - at.y);
+    NSScreen *screen = primary;
+    double best = -1;
+    for (NSScreen *candidate in [NSScreen screens]) {
+        NSRect c = candidate.frame;
+        double dx = pt.x < NSMinX(c) ? NSMinX(c) - pt.x : pt.x > NSMaxX(c) ? pt.x - NSMaxX(c) : 0;
+        double dy = pt.y < NSMinY(c) ? NSMinY(c) - pt.y : pt.y > NSMaxY(c) ? pt.y - NSMaxY(c) : 0;
+        if (best < 0 || dx * dx + dy * dy < best) {
+            best = dx * dx + dy * dy;
+            screen = candidate;
+        }
+    }
+    NSRect f = screen.frame;
+    r->x = f.origin.x;
+    r->y = NSMaxY(primary.frame) - NSMaxY(f);
+    r->w = f.size.width;
+    r->h = f.size.height;
+}
+
+static int
+macos_screens(Rect *out, int max)
+{
+    NSArray *screens = [NSScreen screens];
+    int n = 0;
+    for (NSScreen *screen in screens) {
+        if (n == max)
+            break;
+        NSRect f = screen.frame;
+        out[n++] = (Rect){ f.origin.x, screen_top(f), f.size.width, f.size.height };
+    }
+    return n;
+}
+
+static CGMouseButton cg_button(MouseBtn btn)
+{
+    switch (btn) {
+    case MOUSE_RIGHT: return kCGMouseButtonRight;
+    case MOUSE_MIDDLE: return kCGMouseButtonCenter;
+    default: return kCGMouseButtonLeft;
+    }
+}
+
+static CGEventType cg_down(MouseBtn btn)
+{
+    switch (btn) {
+    case MOUSE_RIGHT: return kCGEventRightMouseDown;
+    case MOUSE_MIDDLE: return kCGEventOtherMouseDown;
+    default: return kCGEventLeftMouseDown;
+    }
+}
+
+static CGEventType cg_up(MouseBtn btn)
+{
+    switch (btn) {
+    case MOUSE_RIGHT: return kCGEventRightMouseUp;
+    case MOUSE_MIDDLE: return kCGEventOtherMouseUp;
+    default: return kCGEventLeftMouseUp;
+    }
+}
+
+static void
+post_release_event(CGEventRef e)
+{
+    if (!e)
+        return;
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+static CGEventRef
+create_mouse_event(CGEventType type, CGPoint pt, CGMouseButton btn)
+{
+    return CGEventCreateMouseEvent(NULL, type, pt, btn);
+}
+
+static void
+macos_mouse_move(double x, double y)
+{
+    post_release_event(create_mouse_event(kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft));
+}
+
+static void
+macos_mouse_position(Point *p)
+{
+    if (!p)
+        return;
+    CGEventRef e = CGEventCreate(NULL);
+    if (!e) {
+        p->x = 0;
+        p->y = 0;
+        return;
+    }
+    CGPoint pt = CGEventGetLocation(e);
+    CFRelease(e);
+    p->x = pt.x;
+    p->y = pt.y;
+}
+
+static void
+macos_mouse_click(MouseBtn btn, double x, double y)
+{
+    CGPoint pt = CGPointMake(x, y);
+    CGMouseButton cb = cg_button(btn);
+    post_release_event(create_mouse_event(cg_down(btn), pt, cb));
+    post_release_event(create_mouse_event(cg_up(btn), pt, cb));
+}
+
+static void
+macos_mouse_dclick(double x, double y)
+{
+    CGPoint pt = CGPointMake(x, y);
+    CGEventRef e[4];
+    e[0] = create_mouse_event(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    e[1] = create_mouse_event(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    e[2] = create_mouse_event(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    e[3] = create_mouse_event(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    if (e[2])
+        CGEventSetIntegerValueField(e[2], kCGMouseEventClickState, 2);
+    if (e[3])
+        CGEventSetIntegerValueField(e[3], kCGMouseEventClickState, 2);
+    for (int i = 0; i < 4; i++)
+        post_release_event(e[i]);
+}
+
+static void
+macos_mouse_scroll(double dx, double dy)
+{
+    CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2,
+        (int32_t)(-dy), (int32_t)(-dx));
+    post_release_event(e);
+}
+
+/* One scoped press, move, release: left button down at the anchor, held while
+   moving to the drop point, released at the drop point even after a failure. */
+static bool
+macos_mouse_drag(double x0, double y0, double x1, double y1)
+{
+    CGPoint from = CGPointMake(x0, y0), to = CGPointMake(x1, y1);
+    CGEventRef down = create_mouse_event(kCGEventLeftMouseDown, from, kCGMouseButtonLeft);
+    if (!down)
+        return false;
+    CGEventPost(kCGHIDEventTap, down);
+    CFRelease(down);
+    CGEventRef move = create_mouse_event(kCGEventLeftMouseDragged, to, kCGMouseButtonLeft);
+    bool ok = true;
+    if (move) {
+        CGEventPost(kCGHIDEventTap, move);
+        CFRelease(move);
+    } else {
+        ok = false;
+    }
+    CGEventRef up = create_mouse_event(kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
+    if (up) {
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    } else {
+        ok = false;
+    }
+    return ok;
+}
+
+static bool
+macos_hotkey_register(const char *keys, void (*cb)(void *), void *ud)
+{
+    return macos_hotkey_register_impl(keys, cb, ud);
+}
+
+static void
+macos_hotkey_unregister_all(void)
+{
+    macos_hotkey_unregister_all_impl();
+}
+
+static bool
+macos_panel_frontmost(void)
+{
+    return g_frontmost;
+}
+
+static void
+macos_panel_acquire(void)
+{
+    /* Without the tap the overlay could not be typed into or dismissed. */
+    if (g_event_tap)
+        return;
+    curuk_notify("Curuk needs Accessibility access",
+                 "Allow Curuk in System Settings > Privacy & Security > Accessibility.");
+    panel_close();
+}
+
+static void
+macos_panel_release(void)
+{
+}
+
+static void
+macos_panel_show(Rect screen)
+{
+    macos_overlay_show(screen);
+}
+
+static void
+macos_panel_hide(void)
+{
+    macos_overlay_hide();
+}
+
+static void
+macos_panel_draw(Rect screen)
+{
+    g_panel_screen = screen;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlay_view)
+            [g_overlay_view setNeedsDisplay:YES];
+    });
+}
+
+static bool
+macos_panel_scope(CurukScope *scope)
+{
+    return macos_mark_context(scope);
+}
+
+static void on_activate(void *ud) { (void)ud; panel_open(); }
+
+static bool
+macos_rebind(const char *keys)
+{
+    macos_hotkey_unregister_all();
+    return !keys[0] || macos_hotkey_register(keys, on_activate, NULL);
+}
+
+static void
+ipc_fd_callback(CFFileDescriptorRef fdref, CFOptionFlags callbackTypes, void *info)
+{
+    (void)callbackTypes;
+    (void)info;
+    ipc_dispatch();
+    CFFileDescriptorEnableCallBacks(fdref, kCFFileDescriptorReadCallBack);
+}
+
+static void
+setup_ipc_runloop(void)
+{
+    int fd = ipc_server_fd();
+    if (fd < 0 || g_ipc_fdref)
+        return;
+    CFFileDescriptorContext ctx = { 0, NULL, NULL, NULL, NULL };
+    g_ipc_fdref = CFFileDescriptorCreate(NULL, fd, false, ipc_fd_callback, &ctx);
+    if (!g_ipc_fdref)
+        return;
+    CFFileDescriptorEnableCallBacks(g_ipc_fdref, kCFFileDescriptorReadCallBack);
+    g_ipc_src = CFFileDescriptorCreateRunLoopSource(NULL, g_ipc_fdref, 0);
+    if (!g_ipc_src) {
+        CFRelease(g_ipc_fdref);
+        g_ipc_fdref = NULL;
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), g_ipc_src, kCFRunLoopDefaultMode);
+}
+
+/* Key-up belonging to a key we swallowed on key-down; keep it out of the app. */
+static bool g_swallow_release = false;
+
+static CGEventRef
+key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon)
+{
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout) {
+        if (g_event_tap)
+            CGEventTapEnable(g_event_tap, true);
+        return event;
+    }
+    if (g_mode != MODE_PANEL) {
+        g_swallow_release = false;
+        return event;
+    }
+    if (type == kCGEventKeyUp) {
+        if (g_swallow_release) {
+            g_swallow_release = false;
+            return NULL;
+        }
+        return event;
+    }
+    if (type == kCGEventTapDisabledByUserInput)
+        return event;
+    if (type != kCGEventKeyDown && type != kCGEventFlagsChanged)
+        return event;
+    if (type == kCGEventFlagsChanged)
+        return NULL;
+
+    UniChar uc[4] = {0};
+    UniCharCount count = 0;
+    CGEventKeyboardGetUnicodeString(event, 4, &count, uc);
+    CGKeyCode code = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    int key = 0;
+    switch (code) {
+    case 36: case 76: key = '\r'; break;
+    case 53: key = 27; break;
+    case 51: case 117: key = 127; break;
+    case 126: key = 0x81; break;
+    case 125: key = 0x82; break;
+    case 123: key = 0x83; break;
+    case 124: key = 0x84; break;
+    case 120: key = 0xF706; break;
+    case 48: key = '\t'; break;
+    case 49: key = ' '; break;
+    default:
+        if (count > 0 && uc[0] < 0x80)
+            key = (int)uc[0];
+        else /* Option still held from the open chord turns letters into symbols. */
+            key = macos_keycode_ascii(code);
+        break;
+    }
+    if (!key)
+        return event;
+    g_swallow_release = true;
+    panel_key(key);
+    return NULL;
+}
+
+static bool
+setup_event_tap(void)
+{
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+        CGEventMaskBit(kCGEventFlagsChanged);
+    g_event_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault, mask, key_tap_callback, NULL);
+    if (!g_event_tap)
+        return false;
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, g_event_tap, 0);
+    if (!src) {
+        CFMachPortInvalidate(g_event_tap);
+        CFRelease(g_event_tap);
+        g_event_tap = NULL;
+        return false;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+    CFRelease(src);
+    CGEventTapEnable(g_event_tap, true);
+    return true;
+}
+
+static void
+macos_cleanup(void)
+{
+    macos_hotkey_unregister_all();
+    overlay_destroy();
+    if (g_event_tap) {
+        CGEventTapEnable(g_event_tap, false);
+        CFMachPortInvalidate(g_event_tap);
+        CFRelease(g_event_tap);
+        g_event_tap = NULL;
+    }
+    if (g_ipc_src) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), g_ipc_src, kCFRunLoopDefaultMode);
+        CFRelease(g_ipc_src);
+        g_ipc_src = NULL;
+    }
+    if (g_ipc_fdref) {
+        CFFileDescriptorInvalidate(g_ipc_fdref);
+        CFRelease(g_ipc_fdref);
+        g_ipc_fdref = NULL;
+    }
+}
+
+static void
+macos_quit(void)
+{
+    macos_cleanup();
+    [NSApp terminate:nil];
+}
+
+static void
+macos_run(void)
+{
+    [NSApp run];
+}
+
+int
+platform_settings(const char *config_path)
+{
+    return macos_settings_run(config_path);
+}
+
+int
+platform_install(bool install, const char *config_path)
+{
+    (void)config_path;
+    /* A bundle is installed by moving it; launchers index /Applications. */
+    printf(install ? "Build the app with `make macos-app` and drag build/macos/Curuk.app to /Applications.\n"
+                     "Start at login is in Settings.\n"
+                   : "Quit Curuk, turn off Start at login in Settings, then move Curuk.app to the Trash.\n");
+    return 0;
+}
+
+/* Accessibility can be granted while we run: retry the tap until it works. */
+@interface CurukTapRetry : NSObject
+@end
+@implementation CurukTapRetry
+- (void)tick:(NSTimer *)timer
+{
+    if (!setup_event_tap())
+        return;
+    [timer invalidate];
+    macos_shell_input_ready();
+    LOG_INFO("Accessibility granted; grid keys active");
+}
+@end
+
+void
+platform_init(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    g_ops = &macos_ops;
+    platform_draw_set(macos_draw_fill_rect, macos_draw_rect, macos_draw_text);
+
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+    bool hotkey_ok = false;
+    if (!g_cfg.kb_open[0]) {
+        LOG_WARN("keybindings.open is empty — daemon hotkey disabled; use `curuk panel` "
+                 "or bind a shortcut to launch it");
+    } else if (!macos_hotkey_register(g_cfg.kb_open, on_activate, NULL)) {
+        LOG_WARN("failed to register panel hotkey '%s' (taken by the system or VoiceOver, "
+                 "or invalid); use `curuk panel` or change [keybindings] open", g_cfg.kb_open);
+    } else {
+        hotkey_ok = true;
+    }
+    bool input_ready = setup_event_tap();
+    if (!input_ready) {
+        LOG_WARN("event tap unavailable (grant Accessibility permission) — grid keys start "
+                 "working as soon as it is granted");
+        [NSTimer scheduledTimerWithTimeInterval:2.0 target:[[CurukTapRetry alloc] init]
+                                       selector:@selector(tick:) userInfo:nil repeats:YES];
+    }
+    setup_ipc_runloop();
+    macos_shell_start(input_ready);
+    if (hotkey_ok)
+        LOG_INFO("curuk %s ready (macOS) — open hotkey: %s, or `curuk panel`",
+                 CURUK_VERSION, g_cfg.kb_open);
+    else
+        LOG_INFO("curuk %s ready (macOS) — open via `curuk panel` only", CURUK_VERSION);
+    macos_run();
+    [pool drain];
+}

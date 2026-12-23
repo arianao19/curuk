@@ -1,0 +1,29 @@
+#include <winver.h>
+
+1 ICON "curuk.ico"
+1 24 "curuk.manifest"
+
+1 VERSIONINFO
+FILEVERSION CURUK_VERSION_RC
+PRODUCTVERSION CURUK_VERSION_RC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Curuk"
+      VALUE "FileDescription", "Curuk keyboard-driven mouse grid"
+      VALUE "FileVersion", CURUK_VERSION_STR
+      VALUE "InternalName", "curuk"
+      VALUE "OriginalFilename", "curuk.exe"
+      VALUE "ProductName", "Curuk"
+      VALUE "ProductVersion", CURUK_VERSION_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

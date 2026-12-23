@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Curuk
+GenericName=Keyboard Mouse Grid
+Comment=Point and click anywhere from the keyboard
+Exec=curuk
+Icon=curuk
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=mouse;keyboard;grid;click;pointer;
+StartupNotify=false
+StartupWMClass=curuk
+X-GNOME-UsesNotifications=true
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Settings
+Exec=curuk settings
