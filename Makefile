@@ -45,8 +45,10 @@ ifeq ($(TARGET_OS), Windows)
     WIN_MINOR := 1
     CFLAGS += -march=i686 -mno-sse2
   else ifneq ($(filter aarch64-%,$(TARGET_TRIPLE)),)
-    WIN_MAJOR := 10
-    WIN_MINOR := 0
+    # Windows refuses to load an image marked subsystem 10.0 (0xC000007B); 6.2 is
+    # the MSVC default for ARM64. WIN_API still sets the real minimum.
+    WIN_MAJOR := 6
+    WIN_MINOR := 2
     WIN_API   := 0x0A00
   endif
   CFLAGS    += -D_WIN32_WINNT=$(WIN_API) -DWINVER=$(WIN_API) -D__USE_MINGW_ANSI_STDIO=1

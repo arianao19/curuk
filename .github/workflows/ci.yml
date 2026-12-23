@@ -156,6 +156,12 @@ jobs:
         uses: vmactions/netbsd-vm@v1
         with:
           run: |
-            pkgin -y install gmake pkgconf libX11 libXext libXinerama libXtst cairo
+            # The VM image ships without pkgin and the base X11 sets.
+            for s in xbase xcomp; do
+              ftp -V -o "/tmp/$s.tar.xz" "https://cdn.netbsd.org/pub/NetBSD/NetBSD-$(uname -r)/$(uname -m)/binary/sets/$s.tar.xz"
+              tar -xpJf "/tmp/$s.tar.xz" -C /
+            done
+            for p in gmake pkgconf cairo; do /usr/sbin/pkg_add -u "$p"; done
+            export PATH="/usr/pkg/bin:/usr/X11R7/bin:$PATH" PKG_CONFIG_PATH=/usr/X11R7/lib/pkgconfig
             gmake audit-keys
             gmake deps-check clean && gmake && gmake test && ./curuk --version
