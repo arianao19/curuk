@@ -1068,6 +1068,16 @@ test_scroll(void)
     g_cfg.scroll_step = 7;
     panel_key('j');
     assert(scrolls == 9 && last_dy == 7 && clicks == 0 && panel_visible());
+    /* Digits multiply the next scroll or nudge only, and are capped. */
+    press("5j");
+    assert(last_dy == 35);
+    press("j");
+    assert(last_dy == 7);
+    press("12k");
+    assert(last_dy == -84);
+    press("99999j");
+    assert(last_dy == 7 * 99);
+    scrolls = 9;
     /* Junk keys (unbound characters, Tab, space) do nothing. */
     press("\t 127;,");
     assert(scrolls == 9 && clicks == 0);
@@ -1418,6 +1428,67 @@ test_display_grid(void)
     panel_key(27);
 }
 
+static void
+test_repeat_and_stay_open(void)
+{
+    char drag[2] = { DRAG_KEY, 0 };
+    /* Nothing to repeat yet: '.' is a no-op and the grid stays. */
+    reset();
+    panel_open();
+    press(".");
+    assert(panel_visible() && clicks == 0);
+    /* ';' needs a letter, clicks, and hands back the full grid. */
+    press(";");
+    assert(clicks == 0 && panel_visible());
+    press("t;");
+    assert(clicks == 1 && last_btn == MOUSE_LEFT && last_click_x == 460 && last_click_y == 137);
+    assert(panel_visible() && panel_region().w == 400 && hides == 0);
+    press("j"); /* the aim stays on the clicked point */
+    assert(last_move_x == 460 && last_move_y == 137);
+    press("ta;q\r");
+    assert(clicks == 3 && last_click_x == 140 && last_click_y == 137 && !panel_visible());
+    /* '.' repeats the kind and the point, from a fresh grid, and closes. */
+    panel_open();
+    press(".");
+    assert(clicks == 4 && last_click_x == 140 && last_btn == MOUSE_LEFT && !panel_visible());
+    panel_open();
+    press("tm");
+    panel_open();
+    press(".");
+    assert(clicks == 6 && last_btn == MOUSE_RIGHT && last_click_x == 460);
+    panel_open();
+    press("qy");
+    panel_open();
+    press(".");
+    assert(dclicks == 2 && last_dclick_x == 140);
+    panel_open();
+    press("t");
+    press(drag);
+    press("q;.\r"); /* ';' and '.' are inert while a drag is anchored */
+    panel_open();
+    press(".");
+    assert(drags == 2 && last_drag_x0 == 460 && last_drag_x1 == 140 && clicks == 6);
+    /* Scope loss and a point that is off every display send nothing. */
+    panel_open();
+    scope_state.identity = 9;
+    press(".");
+    assert(drags == 2 && !panel_visible());
+    scope_state.identity = 3;
+    screen_state = (Rect){ 0, 0, 300, 600 };
+    panel_open();
+    press(".");
+    assert(drags == 2 && !panel_visible());
+    /* Counted nudges move that many pixels and stop at the edge. */
+    reset();
+    panel_open();
+    press("t20");
+    panel_key(0x83);
+    press("99");
+    panel_key(0x81);
+    press("\r");
+    assert(last_click_x == 440 && last_click_y == 100);
+}
+
 int
 main(void)
 {
@@ -1454,6 +1525,7 @@ main(void)
     test_window_clipped_to_screen();
     test_display_follows_window_not_cursor();
     test_display_grid();
+    test_repeat_and_stay_open();
 #ifndef _WIN32
     assert(rmdir(runtime) == 0);
 #endif

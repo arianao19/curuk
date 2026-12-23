@@ -143,7 +143,34 @@ xdotool key s
 no_pointer_before 'Tab drag drop'
 xdotool key Return
 wait_events drag 1 1
-printf 'Verified X11 grid, scroll Button5 at aim, Return click Button1 at %s, m Button3 press/release, y double Button1, Tab drag Button1 press/move/release, and keyboard focus returned after Escape\n' "$(coords)"
+# '.' repeats that drag from a fresh grid without a letter.
+open_grid
+start=$(snap)
+xdotool key period
+wait_events drag 1 1
+# ';' clicks and keeps the grid: two clicks, one open, then a counted scroll.
+open_grid
+start=$(snap)
+xdotool key s semicolon s semicolon
+wait_events stay 1 2
+start=$(snap)
+xdotool key s 3 j Escape
+wait_events count 5 9
+# A held hotkey opens once, and held again closes once without reopening.
+sleep 0.2
+opened=$((opened + 1))
+hold() { xdotool keydown alt keydown semicolon; sleep 1.2; xdotool keyup semicolon keyup alt; sleep 0.2; }
+hold
+test "$(grep -c 'grid opened' "$runtime/curuk.log")" -eq "$opened"
+start=$(snap)
+xdotool key s semicolon
+wait_events held 1 1
+hold
+test "$(grep -c 'grid opened' "$runtime/curuk.log")" -eq "$opened"
+keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log" || true)
+xdotool key a
+wait_for key_after
+printf 'Verified X11 grid, scroll Button5 at aim, Return click Button1 at %s, m Button3 press/release, y double Button1, Tab drag Button1 press/move/release, . repeat, ; click-and-stay, counted scroll, held hotkey, and keyboard focus returned after Escape\n' "$(coords)"
 ./curuk quit
 wait "$pid"
 pid=

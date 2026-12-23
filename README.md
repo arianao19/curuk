@@ -21,7 +21,10 @@ I wanted to keep my hands on the keyboard, partly for speed and partly to give m
 | --- | --- |
 | grid letter | zoom into that cell |
 | Enter / `m` / `y` | left click / right click / double-click |
+| `;` | left click and keep the grid open for the next one |
+| `.` | repeat the last click or drag at the same point; no letter needed |
 | `h` `j` `k` `l` | scroll left / down / up / right |
+| `1`-`99` | count for the next scroll or arrow nudge: `5j`, `20→` |
 | arrows | move the crosshair one pixel |
 | Tab | mark the start of a drag; pick the end, then Enter |
 | Space | next display (not on Wayland) |
@@ -67,9 +70,10 @@ Version 0.3.0. "Current" means this version of the source. "Earlier build" means
 | System | Tested |
 | --- | --- |
 | macOS (Apple Silicon) | current: grid opens on a real machine, core tests |
-| Linux X11 | current: click, double-click, drag, scroll and display switching under Xvfb and Xorg |
+| Linux X11 | current: click, double-click, drag, scroll, `;`, `.`, counts and display switching under Xvfb and Xorg |
 | Linux Wayland | current: click and scroll on headless Sway |
-| Windows 11, Windows XP | earlier build; current: cross-compiles |
+| Windows 11 | current: grid visible, click, right click, double-click, drag, scroll, `;` and `.` on a real PC (5120x2880, 200%) |
+| Windows XP | earlier build; current: cross-compiles |
 | Mac OS X 10.6, FreeBSD 15, OpenBSD 8, GNOME 50, KDE Plasma 6 | earlier build |
 | NetBSD | CI build only |
 

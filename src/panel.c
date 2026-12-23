@@ -18,7 +18,18 @@ static struct {
        until Return confirms and the current aim (ax,ay) is the drop point. */
     bool drag_anchored;
     int dx, dy;
+    int count; /* digits typed so far; multiplies the next scroll or nudge */
 } s;
+
+/* Last click or drag, for '.'. Outlives the grid. */
+static struct {
+    enum { LAST_NONE, LAST_CLICK, LAST_DCLICK, LAST_DRAG } kind;
+    MouseBtn btn;
+    int x, y, x0, y0;
+} last;
+
+/* Bounds a typo; X11 sends one event per wheel step. */
+#define COUNT_MAX 99
 
 static const uint32_t C_INK = 0xFFEEF4FA;
 static const uint32_t C_ACCENT = 0xFFFFB86C;
@@ -158,6 +169,7 @@ void
 panel_init(void)
 {
     memset(&s, 0, sizeof s);
+    memset(&last, 0, sizeof last);
 }
 
 bool
@@ -249,16 +261,66 @@ act_scroll(double dx, double dy)
 }
 
 static void
-act_confirm(MouseBtn btn, bool dclick)
+send_click(MouseBtn btn, bool dclick, int x, int y)
+{
+    if (dclick && g_ops->mouse_dclick)
+        g_ops->mouse_dclick(x, y);
+    else if (!dclick && g_ops->mouse_click)
+        g_ops->mouse_click(btn, x, y);
+}
+
+static void
+send_drag(int x0, int y0, int x1, int y1)
+{
+    if (!g_ops->mouse_drag(x0, y0, x1, y1))
+        LOG_WARN("grid: drag did not complete cleanly");
+}
+
+/* Click the aim; false when the scope was lost and the grid closed instead. */
+static bool
+act_click(MouseBtn btn, bool dclick)
 {
     if (!scope_valid()) {
         close_panel();
-        return;
+        return false;
     }
-    if (dclick && g_ops->mouse_dclick)
-        g_ops->mouse_dclick(s.ax, s.ay);
-    else if (!dclick && g_ops->mouse_click)
-        g_ops->mouse_click(btn, s.ax, s.ay);
+    send_click(btn, dclick, s.ax, s.ay);
+    last.kind = dclick ? LAST_DCLICK : LAST_CLICK;
+    last.btn = btn;
+    last.x = s.ax;
+    last.y = s.ay;
+    return true;
+}
+
+static void
+act_confirm(MouseBtn btn, bool dclick)
+{
+    if (act_click(btn, dclick))
+        close_panel();
+}
+
+/* Is the point still on a display the grid can reach? */
+static bool
+on_screen(int x, int y)
+{
+    Rect r = s.screen;
+    if (!g_ops->scope_is_output)
+        g_ops->screen_bounds((Point){ x, y }, &r);
+    return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+}
+
+static void
+act_repeat(void)
+{
+    if (last.kind == LAST_NONE)
+        return;
+    if (scope_valid() && on_screen(last.x, last.y) &&
+        (last.kind != LAST_DRAG || on_screen(last.x0, last.y0))) {
+        if (last.kind == LAST_DRAG && g_ops->mouse_drag)
+            send_drag(last.x0, last.y0, last.x, last.y);
+        else if (last.kind != LAST_DRAG)
+            send_click(last.btn, last.kind == LAST_DCLICK, last.x, last.y);
+    }
     close_panel();
 }
 
@@ -287,129 +349,25 @@ next_screen(void)
     return true;
 }
 
-/* One grid key; true when the grid must redraw. */
+/* Move the aim n pixels, clamped to the active region. */
 static bool
-grid_key(int key)
+nudge(int key, int n)
 {
-    int low = key | 0x20;
-    if (key == 27) {
-        close_panel();
+    int right = s.area.x + s.area.w - 1, bottom = s.area.y + s.area.h - 1;
+    int nx = s.ax + (key == 0x84 ? n : key == 0x83 ? -n : 0);
+    int ny = s.ay + (key == 0x82 ? n : key == 0x81 ? -n : 0);
+    nx = nx < s.area.x ? s.area.x : nx > right ? right : nx;
+    ny = ny < s.area.y ? s.area.y : ny > bottom ? bottom : ny;
+    if (nx == s.ax && ny == s.ay)
         return false;
-    }
-    if (key == ' ')
-        return next_screen();
-    if (s.drag_anchored) {
-        if (key == '\r' || key == '\n') {
-            if (!scope_valid()) {
-                close_panel();
-                return false;
-            }
-            if (!g_ops->mouse_drag) {
-                LOG_WARN("grid: drag is unavailable on this backend");
-                return false;
-            }
-            if (!g_ops->mouse_drag((double)s.dx, (double)s.dy, (double)s.ax, (double)s.ay))
-                LOG_WARN("grid: drag did not complete cleanly");
-            close_panel();
-            return false;
-        }
-        if (key == 0x81 || key == 0x82 || key == 0x83 || key == 0x84) {
-            int nx = s.ax, ny = s.ay;
-            int right = s.area.x + s.area.w - 1, bottom = s.area.y + s.area.h - 1;
-            if (key == 0x81 && ny > s.area.y) ny--;
-            else if (key == 0x82 && ny < bottom) ny++;
-            else if (key == 0x83 && nx > s.area.x) nx--;
-            else if (key == 0x84 && nx < right) nx++;
-            if (nx == s.ax && ny == s.ay)
-                return false;
-            s.ax = nx;
-            s.ay = ny;
-            return true;
-        }
-        if (key == 127 || key == 8) {
-            if (s.depth > 0) {
-                s.area = s.undo[--s.depth];
-                aim_center();
-                return true;
-            }
-            return false;
-        }
-        int index = region_index(key);
-        if (index < 0)
-            return false;
-        CurukBox next = region_box(s.area, index);
-        if (next.w < 1 || next.h < 1 || s.depth > PANEL_REGIONS + 1 ||
-            (next.w == s.area.w && next.h == s.area.h))
-            return false;
-        s.undo[s.depth++] = s.area;
-        s.area = next;
-        aim_center();
-        return true;
-    }
-    /* h/j/k/l scroll (dx>0 right, dy>0 down); labels are case-insensitive. */
-    if (low == 'h') { act_scroll(-(double)step(), 0); return false; }
-    if (low == 'l') { act_scroll((double)step(), 0); return false; }
-    if (low == 'k') { act_scroll(0, -(double)step()); return false; }
-    if (low == 'j') { act_scroll(0, (double)step()); return false; }
-    /* Keys below are excluded from PANEL_KEYS; m=menu, y=double-click,
-       Tab anchors a drag and resets the grid so the drop point can be chosen
-       anywhere; Return confirms once, Esc cancels. */
-    if (key == '\r' || key == '\n') {
-        if (s.depth > 0)
-            act_confirm(MOUSE_LEFT, false);
-        return false;
-    }
-    if (low == 'm') {
-        if (s.depth > 0)
-            act_confirm(MOUSE_RIGHT, false);
-        return false;
-    }
-    if (low == 'y') {
-        if (s.depth > 0)
-            act_confirm(MOUSE_LEFT, true);
-        return false;
-    }
-    if (key == DRAG_KEY) {
-        if (s.depth <= 0)
-            return false;
-        if (!scope_valid()) {
-            close_panel();
-            return false;
-        }
-        if (!g_ops->mouse_drag) {
-            LOG_WARN("grid: drag is unavailable on this backend");
-            return false;
-        }
-        s.drag_anchored = true;
-        s.dx = s.ax;
-        s.dy = s.ay;
-        s.area = s.undo[0];
-        s.depth = 0;
-        aim_center();
-        return true;
-    }
-    if (key == 0x81 || key == 0x82 || key == 0x83 || key == 0x84) {
-        int nx = s.ax, ny = s.ay;
-        int right = s.area.x + s.area.w - 1, bottom = s.area.y + s.area.h - 1;
-        if (key == 0x81 && ny > s.area.y) ny--;
-        else if (key == 0x82 && ny < bottom) ny++;
-        else if (key == 0x83 && nx > s.area.x) nx--;
-        else if (key == 0x84 && nx < right) nx++;
-        if (nx == s.ax && ny == s.ay)
-            return false;
-        s.ax = nx;
-        s.ay = ny;
-        return true;
-    }
-    if (key == 127 || key == 8) {
-        if (s.depth > 0) {
-            s.area = s.undo[--s.depth];
-            aim_center();
-            return true;
-        }
-        return false;
-    }
+    s.ax = nx;
+    s.ay = ny;
+    return true;
+}
 
+static bool
+select_region(int key)
+{
     int index = region_index(key);
     if (index < 0)
         return false;
@@ -423,6 +381,97 @@ grid_key(int key)
     s.area = next;
     aim_center();
     return true;
+}
+
+static void
+grid_reset(void)
+{
+    if (s.depth > 0)
+        s.area = s.undo[0];
+    s.depth = 0;
+}
+
+/* One grid key; true when the grid must redraw. */
+static bool
+grid_key(int key)
+{
+    int low = key | 0x20;
+    bool enter = key == '\r' || key == '\n';
+    if (key == 27) {
+        close_panel();
+        return false;
+    }
+    if (key >= '0' && key <= '9') {
+        s.count = s.count * 10 + key - '0';
+        if (s.count > COUNT_MAX)
+            s.count = COUNT_MAX;
+        return false;
+    }
+    int n = s.count ? s.count : 1;
+    s.count = 0;
+    if (key == ' ')
+        return next_screen();
+    if (key >= 0x81 && key <= 0x84)
+        return nudge(key, n);
+    if (key == 127 || key == 8) {
+        if (s.depth <= 0)
+            return false;
+        s.area = s.undo[--s.depth];
+        aim_center();
+        return true;
+    }
+    if (s.drag_anchored) {
+        if (!enter)
+            return select_region(key);
+        if (scope_valid()) {
+            send_drag(s.dx, s.dy, s.ax, s.ay);
+            last.kind = LAST_DRAG;
+            last.x0 = s.dx;
+            last.y0 = s.dy;
+            last.x = s.ax;
+            last.y = s.ay;
+        }
+        close_panel();
+        return false;
+    }
+    /* h/j/k/l scroll (dx>0 right, dy>0 down); labels are case-insensitive. */
+    if (low == 'h') { act_scroll(-(double)step() * n, 0); return false; }
+    if (low == 'l') { act_scroll((double)step() * n, 0); return false; }
+    if (low == 'k') { act_scroll(0, -(double)step() * n); return false; }
+    if (low == 'j') { act_scroll(0, (double)step() * n); return false; }
+    /* Keys below are excluded from PANEL_KEYS. Clicks need a letter first; '.'
+       does not, it reuses the last point. */
+    if (key == '.') { act_repeat(); return false; }
+    if (enter || low == 'm' || low == 'y' || key == ';' || key == DRAG_KEY) {
+        if (s.depth <= 0)
+            return false;
+        if (enter || low == 'm' || low == 'y') {
+            act_confirm(low == 'm' ? MOUSE_RIGHT : MOUSE_LEFT, low == 'y');
+            return false;
+        }
+        if (key == ';') { /* click, then start over with the grid still open */
+            if (!act_click(MOUSE_LEFT, false))
+                return false;
+            grid_reset();
+            return true;
+        }
+        if (!scope_valid()) {
+            close_panel();
+            return false;
+        }
+        if (!g_ops->mouse_drag) {
+            LOG_WARN("grid: drag is unavailable on this backend");
+            return false;
+        }
+        /* Anchor the start; the full grid returns to pick the drop point. */
+        s.drag_anchored = true;
+        s.dx = s.ax;
+        s.dy = s.ay;
+        grid_reset();
+        aim_center();
+        return true;
+    }
+    return select_region(key);
 }
 
 void

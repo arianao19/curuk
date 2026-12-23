@@ -127,6 +127,8 @@ Open with the hotkey or `curuk panel`. Opening again while visible closes the gr
 - `m` right-clicks (opens a context menu) and `y` double-clicks at the same crosshair, once at least one letter has been chosen; both close the grid and pass the same scope check as Enter. Middle click is not bound in the grid; use `curuk middle_click`.
 - Backspace undoes the last letter (and its aim); nudges do not consume the undo stack.
 - `h`/`j`/`k`/`l` scroll left/down/up/right at the crosshair by `scroll_step`, available immediately. They never click and do not close the grid; the crosshair stays where it was.
+- `;` left-clicks at the crosshair, once a letter has been chosen, and starts over with the grid still open. `.` repeats the last click, right click, double-click or drag at the same screen point and closes; it needs no letter and does nothing before the first action or when that point is off every display.
+- Digits set a count (up to 99) for the next scroll or arrow nudge: `5j` scrolls five steps, `20` then Right moves 20 pixels. Any other key drops the count.
 - Drag: pick the start with a letter, press Tab to anchor it (the grid resets so the drop can be anywhere; Space first for another display), pick the drop with letters, then press Return to emit one left-button drag from the anchor to the drop. Esc cancels.
 - Space restarts the grid on the next display (macOS, Windows, X11/BSD; no-op with one display and on Wayland).
 - Esc closes the grid without moving the pointer.

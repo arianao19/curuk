@@ -228,7 +228,7 @@ macos_overlay_show(Rect screen)
                                      screen.w, screen.h);
         if (!g_overlay_win)
             overlay_create();
-        [g_overlay_win setFrame:g_overlay_frame display:YES];
+        [g_overlay_win setFrame:g_overlay_frame display:NO]; /* drawn once, below */
         [g_overlay_view setFrame:g_overlay_win.contentView.bounds];
         [g_overlay_win orderFront:nil];
         [g_overlay_win setIgnoresMouseEvents:YES];

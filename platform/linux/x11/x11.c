@@ -16,6 +16,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/XKBlib.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xinerama.h>
 #include <X11/extensions/shape.h>
@@ -45,6 +46,9 @@ static unsigned open_modmask;
 static void (*open_cb)(void *);
 static void *open_ud;
 static int grab_failed;
+/* A held open chord auto-repeats; only a fresh press may toggle. Closing waits
+   for the release, the last event the keyboard grab still delivers. */
+static bool open_held, close_on_release;
 
 static void x11_mouse_position(Point *p);
 static void x11_screen_bounds(Point at, Rect *r);
@@ -552,7 +556,7 @@ static int xkey_to_panel(KeySym ks, unsigned int state)
         return shift ? (int)(ks - XK_a + 'A') : (int)(ks - XK_a + 'a');
     }
     if (ks >= XK_A && ks <= XK_Z) return (int)(ks - XK_A + 'A');
-    if (ks >= XK_0 && ks <= XK_9) return (int)(ks - XK_0 + '0');
+    if (ks > XK_space && ks <= XK_asciitilde) return (int)ks; /* keysym == ASCII */
     if (ks >= XK_KP_0 && ks <= XK_KP_9) return (int)(ks - XK_KP_0 + '0');
     return 0;
 }
@@ -563,6 +567,12 @@ static void dispatch_xevent(XEvent *ev)
     case KeyPress: {
         if (open_cb && ev->xkey.keycode == open_keycode &&
             (ev->xkey.state & ~(LockMask | Mod2Mask)) == open_modmask) {
+            if (g_mode == MODE_PANEL) {
+                if (!open_held) close_on_release = true;
+                break;
+            }
+            open_held = true;
+            close_on_release = false;
             open_cb(open_ud);
             break;
         }
@@ -574,6 +584,12 @@ static void dispatch_xevent(XEvent *ev)
         if (key) panel_key(key);
         break;
     }
+    case KeyRelease:
+        if (ev->xkey.keycode != open_keycode) break;
+        open_held = false;
+        if (close_on_release && g_mode == MODE_PANEL && open_cb) open_cb(open_ud);
+        close_on_release = false;
+        break;
     case Expose:
         if (ev->xexpose.count == 0) overlay_draw();
         break;
@@ -664,6 +680,7 @@ void platform_init_x11(int argc, char **argv)
         exit(1);
     }
     XSetErrorHandler(x_error_default);
+    XkbSetDetectableAutoRepeat(dpy, True, NULL); /* repeats send no KeyRelease */
     screen = DefaultScreen(dpy);
     root = RootWindow(dpy, screen);
     int ev, err, maj, min;
