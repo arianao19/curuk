@@ -1,5 +1,5 @@
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* realpath */
 #endif
 #include "config.h"
 #include "log.h"
@@ -159,7 +159,7 @@ config_load(Config *cfg, const char *path)
         char *key = p;
         char *val = ltrim(eq + 1);
         rtrim(key);
-        if (*val != '"') {
+        if (*val != '"' && *val != '[') {
             char *hash = strchr(val, '#');
             if (hash) {
                 *hash = '\0';
@@ -187,20 +187,33 @@ config_load(Config *cfg, const char *path)
                 LOG_WARN("%s:%d invalid general.%s ignored (use true or false)", path, lineno, key);
         } else if (strcmp(section, "general") == 0 && strcmp(key, "excluded_apps") == 0) {
             /* Elements are TOML basic strings, so names written by config_quote
-               (escaped quotes, backslashes) read back unchanged. */
+               (escaped quotes, backslashes) read back unchanged. The array may
+               span lines. A broken one fails the load: a dropped name would let
+               the grid open over an app the user excluded. */
             const char *q = val;
-            if (*q == '[') q++;
-            cfg->excluded_count = 0;
-            while (*q && *q != ']' && cfg->excluded_count < CURUK_EXCLUDED_MAX) {
-                while (*q && (*q == ' ' || *q == ',' || *q == '\t')) q++;
-                if (*q != '"') break;
-                char *slot = cfg->excluded_apps[cfg->excluded_count];
-                q = parse_string(q, slot, CURUK_APP_MAX);
-                if (!q) {
-                    LOG_WARN("%s:%d invalid general.excluded_apps entry ignored", path, lineno);
-                    break;
+            int count = 0;
+            bool array = *q == '[', good = array || *q == '"';
+            if (array) q++;
+            while (good) {
+                while (*q == ',' || isspace((unsigned char)*q)) q++;
+                if (*q == ']') break;
+                if (!*q || *q == '#') {
+                    good = fgets(line, sizeof line, f) != NULL;
+                    lineno++;
+                    q = line;
+                    continue;
                 }
-                if (slot[0]) cfg->excluded_count++;
+                char *slot = cfg->excluded_apps[count];
+                good = count < CURUK_EXCLUDED_MAX && (q = parse_string(q, slot, CURUK_APP_MAX));
+                if (good && slot[0]) count++;
+                if (!array) break; /* one bare name */
+            }
+            cfg->excluded_count = count;
+            if (!good) {
+                LOG_ERR("%s:%d invalid general.excluded_apps (a list of up to %d quoted names)",
+                        path, lineno, CURUK_EXCLUDED_MAX);
+                ok = false;
+                break;
             }
         } else if (strcmp(section, "keybindings") == 0 &&
                    (strcmp(key, "activate") == 0 || strcmp(key, "grid") == 0 ||
@@ -354,11 +367,35 @@ replace_file(const char *tmp, const char *path)
 #endif
 }
 
+/* Where the array starting at v ends, or NULL if it is no closed array. */
+static const char *
+array_end(const char *v)
+{
+    bool quoted = false;
+    if (*v != '[')
+        return NULL;
+    for (v++; *v; v++) {
+        if (quoted && *v == '\\' && v[1]) v++;
+        else if (*v == '"') quoted = !quoted;
+        else if (!quoted && *v == ']') return v;
+        else if (!quoted && *v == '#') {
+            v = strchr(v, '\n');
+            if (!v) return NULL;
+        }
+    }
+    return NULL;
+}
+
 bool
 config_set(const char *path, const char *section, const char *key, const char *value)
 {
     if (!path || !path[0] || !section || !key || !value || strchr(value, '\n'))
         return false;
+#ifndef _WIN32
+    char real[PATH_MAX];
+    if (realpath(path, real)) /* a symlinked config (dotfiles) stays a symlink */
+        path = real;
+#endif
     Buf in = {0}, out = {0};
     FILE *f = fopen(path, "rb");
     if (f) {
@@ -421,6 +458,13 @@ config_set(const char *path, const char *section, const char *key, const char *v
             if (eq && (size_t)(k - t) == strlen(key) && memcmp(t, key, strlen(key)) == 0) {
                 buf_line(&out, key, value, nl);
                 done = true;
+                const char *v = eq + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                const char *end = array_end(v); /* may be lines below */
+                if (end && end >= p + len) {
+                    eol = strchr(end, '\n');
+                    len = eol ? (size_t)(eol - p) + 1 : strlen(p);
+                }
                 insert_at = out.n;
                 p += len;
                 continue;
