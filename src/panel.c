@@ -18,6 +18,7 @@ static struct {
        until Return confirms and the current aim (ax,ay) is the drop point. */
     bool drag_anchored;
     int dx, dy;
+    char labels[PANEL_REGIONS][CURUK_LABEL_MAX];
     int count; /* digits typed so far; multiplies the next scroll or nudge */
 } s;
 
@@ -192,6 +193,18 @@ panel_close(void)
 }
 
 void
+panel_load_labels(void)
+{
+    for (int i = 0; i < PANEL_REGIONS; i++) {
+        char *label = s.labels[i];
+        if (!g_ops->key_label || !g_ops->key_label(PANEL_KEYS[i], label) || !label[0]) {
+            label[0] = PANEL_KEYS[i];
+            label[1] = '\0';
+        }
+    }
+}
+
+void
 panel_open(void)
 {
     if (s.visible) {
@@ -233,6 +246,7 @@ panel_open(void)
             s.ay = cy;
         }
     }
+    panel_load_labels();
     s.visible = true;
     g_mode = MODE_PANEL;
     if (g_ops->panel_acquire)
@@ -583,8 +597,7 @@ panel_draw(Rect screen)
             if (kx < sx || ky < sy)
                 continue;
             platform_draw_fill_rect((Rect){ kx, ky, tw, th }, C_CELL_KEY);
-            char label[2] = { PANEL_KEYS[i], '\0' };
-            platform_draw_text(kx + (tw - fs * 0.61) / 2.0, ky + fs, label, C_INK, fs);
+            platform_draw_text(kx + (tw - fs * 0.61) / 2.0, ky + fs, s.labels[i], C_INK, fs);
         }
     }
     draw_cross(s.ax, s.ay, 9, 3);

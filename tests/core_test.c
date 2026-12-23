@@ -7,6 +7,7 @@
 #include "config.h"
 #include "ipc.h"
 #include "ipc_parse.h"
+#include "keys.h"
 #include "panel.h"
 #include "platform_draw.h"
 #include "shell.h"
@@ -1489,6 +1490,44 @@ test_repeat_and_stay_open(void)
     assert(last_click_x == 440 && last_click_y == 100);
 }
 
+static char drawn[256];
+static void mock_text(double x, double y, const char *text, uint32_t c, double size)
+{
+    (void)x; (void)y; (void)c; (void)size;
+    strncat(drawn, text, sizeof drawn - strlen(drawn) - 1);
+}
+static void mock_fill(Rect r, uint32_t c) { (void)r; (void)c; }
+static void mock_rect(Rect r, uint32_t c, double w) { (void)r; (void)c; (void)w; }
+static bool mock_label(char us, char out[CURUK_LABEL_MAX])
+{
+    if (us == 'q') { memcpy(out, "\xd0\xb9", 3); return true; } /* Cyrillic */
+    if (us == 'w') { out[0] = '\0'; return true; }
+    return false;
+}
+
+/* Labels come from the layout, falling back to the US character. */
+static void
+test_layout_labels(void)
+{
+    int row, col;
+    assert(us_position(';', &row, &col) && row == 2 && col == 9);
+    assert(us_position('1', &row, &col) && row == 0 && col == 0);
+    assert(!us_position('Q', &row, &col) && !us_position(0, &row, &col));
+    for (const char *k = PANEL_KEYS "hjklmy;."; *k; k++)
+        assert(us_position(*k, &row, &col)); /* every grid key has a position */
+    platform_draw_set(mock_fill, mock_rect, mock_text);
+    reset();
+    struct platform_ops ops = test_ops;
+    ops.key_label = mock_label;
+    g_ops = &ops;
+    panel_open();
+    drawn[0] = '\0';
+    panel_draw(screen_state);
+    assert(strcmp(drawn, "\xd0\xb9" "wertasdfgzxcvbnuiop") == 0);
+    panel_close();
+    g_ops = &test_ops;
+}
+
 int
 main(void)
 {
@@ -1526,6 +1565,7 @@ main(void)
     test_display_follows_window_not_cursor();
     test_display_grid();
     test_repeat_and_stay_open();
+    test_layout_labels();
 #ifndef _WIN32
     assert(rmdir(runtime) == 0);
 #endif

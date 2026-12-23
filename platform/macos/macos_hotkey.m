@@ -65,6 +65,39 @@ macos_hotkey_is_registered(unsigned code, CGEventFlags flags)
     return false;
 }
 
+/* What the current layout prints on a key, unshifted. */
+static bool
+keycode_label(UInt32 code, char out[CURUK_LABEL_MAX])
+{
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source)
+        return false;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    UniChar text[4];
+    UniCharCount n = 0;
+    UInt32 dead = 0;
+    bool ok = data && UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data),
+        (UInt16)code, kUCKeyActionDisplay, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask,
+        &dead, 4, &n, text) == noErr && n > 0 && text[0] > ' ';
+    CFRelease(source);
+    if (!ok)
+        return false;
+    CFStringRef string = CFStringCreateWithCharacters(NULL, text, n);
+    ok = string && CFStringGetCString(string, out, CURUK_LABEL_MAX, kCFStringEncodingUTF8);
+    if (string)
+        CFRelease(string);
+    return ok;
+}
+
+bool
+macos_key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    for (int i = 0; s_keycode_map[i].name; i++)
+        if (s_keycode_map[i].name[0] == us && !s_keycode_map[i].name[1])
+            return keycode_label(s_keycode_map[i].code, out);
+    return false;
+}
+
 static bool
 parse_hotkey(const char *keys, UInt32 *out_mods, UInt32 *out_keycode)
 {
@@ -102,6 +135,16 @@ parse_hotkey(const char *keys, UInt32 *out_mods, UInt32 *out_keycode)
         p = end + 1;
     }
 
+    /* The key that prints the character, else the key at its US position. */
+    for (int i = 0; !key_part[1] && s_keycode_map[i].name; i++) {
+        char label[CURUK_LABEL_MAX];
+        if (!s_keycode_map[i].name[1] && keycode_label(s_keycode_map[i].code, label) &&
+            strcasecmp(label, key_part) == 0) {
+            *out_mods = mods;
+            *out_keycode = s_keycode_map[i].code;
+            return true;
+        }
+    }
     for (int i = 0; s_keycode_map[i].name; i++) {
         if (strcasecmp(s_keycode_map[i].name, key_part) == 0) {
             *out_mods = mods;

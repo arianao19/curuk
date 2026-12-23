@@ -7,7 +7,7 @@ curuk is a keyboard-driven mouse pointer and scroll daemon for desktop windows.
 Core model:
 
 1. One global hotkey (default `alt+;`, Option+; on macOS) or `curuk panel` opens a 5x4 grid over the whole display under the cursor; on Wayland the grid covers the chosen output.
-2. Each letter (`qwert asdfg zxcvb nuiop`, row-major, case-insensitive) selects one of 20 regions; the active region is redrawn with the same 20 labels. Repeat until the aim crosshair sits on the target. `h`, `j`, `k`, `l` are reserved for scrolling.
+2. Each letter (`qwert asdfg zxcvb nuiop`, row-major, case-insensitive) selects one of 20 regions; the active region is redrawn with the same 20 labels. Repeat until the aim crosshair sits on the target. `h`, `j`, `k`, `l` are reserved for scrolling. Keys are matched by position and named here as on a US keyboard; the labels show what your layout prints on them. If a label cannot be shown, the US letter appears. The hotkey is the key that prints its character, or its US position if none does.
 3. Arrow keys nudge the aim one pixel; Backspace undoes one letter; Enter clicks the aim once at least one letter is chosen; Esc exits.
 4. `h`/`j`/`k`/`l` scroll at the crosshair immediately, including before any letter. The pointer is moved to the aim only when a scroll or click is sent, and the display/output is re-validated first.
 

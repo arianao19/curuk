@@ -30,6 +30,8 @@ I wanted to keep my hands on the keyboard, partly for speed and partly to give m
 | Space | next display (not on Wayland) |
 | Backspace / Esc | undo one letter / close |
 
+Keys work by position, and the grid shows what your own layout prints on them, so its shape is the same on QWERTY, Dvorak, AZERTY, Russian or Arabic. The keys above are named as on a US keyboard.
+
 Clicks need at least one letter first. The real pointer stays put until you click, drag or scroll.
 
 ## Build
@@ -81,7 +83,7 @@ Version 0.3.0. On each system below, a click logger checked click, right click, 
 
 Known limits:
 
-- The grid follows the letters a key types, laid out for QWERTY. On Dvorak, Colemak or AZERTY every label works, but the cells no longer line up with the keys. On Linux and BSD, layouts without Latin letters (Russian, Greek, Arabic) cannot use the grid yet.
+- A keyboard that does Dvorak or Colemak in its own firmware looks like QWERTY to the computer: labels stay correct, but the cells do not line up with the keys. Set the layout in the operating system instead.
 - Wayland needs `zwlr_layer_shell_v1` and `zwlr_virtual_pointer_manager_v1`, or the RemoteDesktop portal in a build with `CURUK_WITH_PORTAL=1`.
 - X11 without a compositor cannot dim the screen behind the grid. Labels and lines still show.
 - Horizontal scroll needs Windows Vista or newer.
@@ -93,6 +95,7 @@ make test            # core tests
 make quality-gate    # clean build, core tests, static checks, cppcheck if installed
 xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
 sh scripts/smoke-wayland.sh
+xvfb-run -a -s '-screen 0 800x600x24' sh tests/x11/layouts.sh
 ```
 
 The config and IPC parsers have a libFuzzer harness in `tests/fuzz`.

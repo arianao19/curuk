@@ -55,6 +55,8 @@ typedef struct {
     bool excluded; /* focused app is in excluded_apps */
 } CurukScope;
 
+#define CURUK_LABEL_MAX 8
+
 struct platform_ops {
     void (*mouse_move)(double x, double y);
     void (*mouse_position)(Point *p);
@@ -72,6 +74,9 @@ struct platform_ops {
     void (*panel_show)(Rect screen);
     void (*panel_hide)(void);
     void (*panel_draw)(Rect screen);
+    /* What the user's layout prints on the key at US position `us`, as UTF-8.
+       False or NULL op: the US character is shown. */
+    bool (*key_label)(char us, char out[CURUK_LABEL_MAX]);
     bool (*panel_frontmost)(void);
     bool (*panel_scope)(CurukScope *scope);
     /* panel_scope already returns the area the grid covers (Wayland output). */

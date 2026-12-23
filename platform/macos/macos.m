@@ -51,6 +51,7 @@ static const struct platform_ops macos_ops = {
     .panel_acquire           = macos_panel_acquire,
     .panel_release           = macos_panel_release,
     .panel_show              = macos_panel_show,
+    .key_label               = macos_key_label,
     .panel_hide              = macos_panel_hide,
     .panel_draw              = macos_panel_draw,
     .panel_frontmost         = macos_panel_frontmost,
@@ -561,10 +562,10 @@ key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void
     case 48: key = '\t'; break;
     case 49: key = ' '; break;
     default:
-        if (count > 0 && uc[0] < 0x80)
+        /* By position; the character only for keys outside the letter rows. */
+        key = macos_keycode_ascii(code);
+        if (!key && count > 0 && uc[0] < 0x80)
             key = (int)uc[0];
-        else /* Option still held from the open chord turns letters into symbols. */
-            key = macos_keycode_ascii(code);
         break;
     }
     if (!key)

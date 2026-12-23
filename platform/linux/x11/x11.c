@@ -17,6 +17,9 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
+#include <locale.h>
+#include "../label_font.h"
+#include "../xkb_names.h"
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xinerama.h>
 #include <X11/extensions/shape.h>
@@ -361,6 +364,40 @@ x11_error_grab(Display *d, XErrorEvent *ev)
     return 0;
 }
 
+static char us_of_code[256]; /* US character at each keycode's position, or 0 */
+
+static void load_key_positions(void)
+{
+    memset(us_of_code, 0, sizeof us_of_code);
+    XkbDescPtr desc = XkbGetMap(dpy, 0, XkbUseCoreKbd);
+    if (!desc) return;
+    if (XkbGetNames(dpy, XkbKeyNamesMask, desc) == Success && desc->names && desc->names->keys)
+        for (int code = desc->min_key_code; code <= desc->max_key_code; code++)
+            us_of_code[code] = (char)xkb_name_to_us(desc->names->keys[code].name);
+    XkbFreeKeyboard(desc, XkbAllComponentsMask, True);
+}
+
+static KeyCode code_of_us(char us)
+{
+    for (int code = 1; code < 256; code++)
+        if (us && us_of_code[code] == us) return (KeyCode)code;
+    return 0;
+}
+
+static bool x11_key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    XkbStateRec state = {0};
+    KeyCode code = code_of_us(us);
+    if (!code) return false;
+    XkbGetState(dpy, XkbUseCoreKbd, &state);
+    KeySym ks = XkbKeycodeToKeysym(dpy, code, state.group, 0);
+    int extra = 0;
+    int n = XkbTranslateKeySym(dpy, &ks, 0, out, CURUK_LABEL_MAX - 1, &extra);
+    if (n <= 0 || extra || (unsigned char)out[0] <= ' ') return false;
+    out[n] = '\0';
+    return label_font_has(out);
+}
+
 static bool
 parse_open_key(const char *keys, unsigned *mods_out, KeyCode *code_out)
 {
@@ -405,6 +442,9 @@ parse_open_key(const char *keys, unsigned *mods_out, KeyCode *code_out)
     if (ks == NoSymbol)
         return false;
     KeyCode kc = XKeysymToKeycode(dpy, ks);
+    /* A character the layout lacks, or only prints shifted: its US position. */
+    KeyCode position = key_part[1] ? 0 : code_of_us(key_part[0]);
+    if (position && (!kc || XkbKeycodeToKeysym(dpy, kc, 0, 0) != ks)) kc = position;
     if (!kc)
         return false;
     *mods_out = mods;
@@ -537,7 +577,7 @@ static bool x11_panel_scope(CurukScope *scope)
 
 static void x11_quit(void) { running = false; }
 
-static int xkey_to_panel(KeySym ks, unsigned int state)
+static int xkey_to_panel(KeySym ks, unsigned int state, unsigned int code)
 {
     switch (ks) {
     case XK_Escape: return 27;
@@ -551,6 +591,8 @@ static int xkey_to_panel(KeySym ks, unsigned int state)
     case XK_space: case XK_KP_Space: return ' ';
     default: break;
     }
+    if (code < 256 && us_of_code[code]) return us_of_code[code];
+    /* No known position (virtual keyboards): go by the character. */
     if (ks >= XK_a && ks <= XK_z) {
         bool shift = (state & ShiftMask) != 0;
         return shift ? (int)(ks - XK_a + 'A') : (int)(ks - XK_a + 'a');
@@ -580,10 +622,14 @@ static void dispatch_xevent(XEvent *ev)
         KeySym ks;
         char text[8];
         XLookupString(&ev->xkey, text, sizeof text, &ks, NULL);
-        int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask));
+        int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask), ev->xkey.keycode);
         if (key) panel_key(key);
         break;
     }
+    case MappingNotify:
+        XRefreshKeyboardMapping(&ev->xmapping);
+        load_key_positions();
+        break;
     case KeyRelease:
         if (ev->xkey.keycode != open_keycode) break;
         open_held = false;
@@ -619,6 +665,7 @@ static struct platform_ops x11_ops = {
     .panel_acquire = x11_panel_acquire,
     .panel_release = x11_panel_release,
     .panel_show = x11_panel_show,
+    .key_label = x11_key_label,
     .panel_hide = x11_panel_hide,
     .panel_draw = x11_panel_draw,
     .panel_frontmost = x11_panel_frontmost,
@@ -680,6 +727,8 @@ void platform_init_x11(int argc, char **argv)
         exit(1);
     }
     XSetErrorHandler(x_error_default);
+    setlocale(LC_CTYPE, ""); /* key labels come out in the locale's encoding */
+    load_key_positions();
     XkbSetDetectableAutoRepeat(dpy, True, NULL); /* repeats send no KeyRelease */
     screen = DefaultScreen(dpy);
     root = RootWindow(dpy, screen);

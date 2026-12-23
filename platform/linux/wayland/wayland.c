@@ -9,6 +9,8 @@
 #include "../platform.h"
 #include "../shell_xdg.h"
 #include "wayland_internal.h"
+#include "../label_font.h"
+#include "../xkb_names.h"
 
 #include <cairo/cairo.h>
 #include <fcntl.h>
@@ -417,12 +419,19 @@ static void kb_modifiers(void *d, struct wl_keyboard *k, uint32_t serial,
     uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group)
 {
     (void)d; (void)k; (void)serial;
-    if (g_xkb_state) xkb_state_update_mask(g_xkb_state, depressed, latched, locked, 0, 0, group);
+    if (!g_xkb_state) return;
+    xkb_layout_index_t before = xkb_state_serialize_layout(g_xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    xkb_state_update_mask(g_xkb_state, depressed, latched, locked, 0, 0, group);
+    /* The active layout is only known once the grid has the keyboard. */
+    if (panel_active && before != xkb_state_serialize_layout(g_xkb_state, XKB_STATE_LAYOUT_EFFECTIVE)) {
+        panel_load_labels();
+        overlay_redraw_internal();
+    }
 }
 static void kb_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
 { (void)d; (void)k; (void)rate; (void)delay; }
 
-static int xkb_to_panel(xkb_keysym_t sym)
+static int xkb_to_panel(xkb_keysym_t sym, xkb_keycode_t code)
 {
     switch (sym) {
     case XKB_KEY_Escape: return 27;
@@ -436,6 +445,9 @@ static int xkb_to_panel(xkb_keysym_t sym)
     case XKB_KEY_space: return ' ';
     default: break;
     }
+    int us = xkb_name_to_us(xkb_keymap_key_get_name(g_xkb_keymap, code));
+    if (us) return us;
+    /* No known position (virtual keyboards): go by the character. */
     if (sym >= 'a' && sym <= 'z') return (int)sym;
     if (sym >= 'A' && sym <= 'Z') return (int)sym;
     if (sym >= '0' && sym <= '9') return (int)sym;
@@ -456,6 +468,21 @@ static int xkb_to_panel(xkb_keysym_t sym)
     return 0;
 }
 
+static bool wl_key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    if (!g_xkb_keymap || !g_xkb_state) return false;
+    xkb_keycode_t max = xkb_keymap_max_keycode(g_xkb_keymap);
+    for (xkb_keycode_t code = xkb_keymap_min_keycode(g_xkb_keymap); code <= max; code++) {
+        if (xkb_name_to_us(xkb_keymap_key_get_name(g_xkb_keymap, code)) != us) continue;
+        const xkb_keysym_t *syms;
+        xkb_layout_index_t layout = xkb_state_key_get_layout(g_xkb_state, code);
+        return xkb_keymap_key_get_syms_by_level(g_xkb_keymap, code, layout, 0, &syms) == 1 &&
+            xkb_keysym_to_utf8(syms[0], out, CURUK_LABEL_MAX) > 1 && (unsigned char)out[0] > ' ' &&
+            label_font_has(out);
+    }
+    return false;
+}
+
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     uint32_t time, uint32_t key, uint32_t state)
 {
@@ -463,7 +490,7 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_state || !panel_active)
         return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_state, key + 8);
-    int translated = xkb_to_panel(sym);
+    int translated = xkb_to_panel(sym, key + 8);
     if (!translated) {
         char buf[8];
         int n = xkb_state_key_get_utf8(g_xkb_state, key + 8, buf, sizeof buf);
@@ -1242,6 +1269,7 @@ static const struct platform_ops wl_ops = {
     .hotkey_register = wl_hotkey_register,
     .hotkey_unregister_all = wl_hotkey_unregister_all,
     .panel_acquire = wl_panel_acquire,
+    .key_label = wl_key_label,
     .panel_release = wl_panel_release,
     .panel_draw = wl_panel_draw,
     .panel_frontmost = wl_panel_frontmost,

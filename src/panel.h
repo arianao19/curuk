@@ -9,7 +9,8 @@
 #define PANEL_COLS 5
 #define PANEL_ROWS 4
 #define PANEL_REGIONS (PANEL_COLS * PANEL_ROWS)
-/* Row-major over the 5x4 grid; h/j/k/l are reserved for scrolling. */
+/* Key positions, named by their US character (see keys.h); the labels drawn come
+   from the user's layout. Row-major over the 5x4 grid; h/j/k/l are reserved for scrolling. */
 #define PANEL_KEYS "qwertasdfgzxcvbnuiop"
 /* All 26 letters are taken (20 labels, h/j/k/l, m, y), so drag uses the
    Tab key: no label, action, hotkey or text-editing meaning inside the grid. */
@@ -21,6 +22,8 @@ typedef struct {
 
 void panel_init(void);
 void panel_open(void);
+/* Read the labels from the user's layout again; the caller redraws. */
+void panel_load_labels(void);
 void panel_close(void);
 bool panel_visible(void);
 CurukBox panel_region(void);

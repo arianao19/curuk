@@ -1,5 +1,6 @@
 #include "curuk.h"
 #include "ipc.h"
+#include "keys.h"
 #include "log.h"
 #include "panel.h"
 #include "platform_draw.h"
@@ -189,15 +190,17 @@ static void draw_text(double x, double y, const char *text, uint32_t argb, doubl
 {
     if (!draw_dc || !(argb >> 24)) return;
     HFONT font = CreateFontA(-bounded_long(font_size), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
         FIXED_PITCH | FF_MODERN, "Courier New");
     if (!font) return;
     HGDIOBJ old_font = SelectObject(draw_dc, font);
     SetBkMode(draw_dc, TRANSPARENT);
     SetTextAlign(draw_dc, TA_BASELINE | TA_LEFT);
     SetTextColor(draw_dc, rgb(argb));
-    TextOutA(draw_dc, bounded_long(x - overlay_bounds.left),
-             bounded_long(y - overlay_bounds.top), text, (int)strlen(text));
+    WCHAR wide[CURUK_LABEL_MAX];
+    int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, CURUK_LABEL_MAX);
+    TextOutW(draw_dc, bounded_long(x - overlay_bounds.left),
+             bounded_long(y - overlay_bounds.top), wide, n > 0 ? n - 1 : 0);
     SelectObject(draw_dc, old_font);
     DeleteObject(font);
 }
@@ -301,7 +304,44 @@ static UINT pressed_modifiers(void)
     return m;
 }
 
-static int key_code(DWORD key)
+/* Set 1 scan code of a row's first key; the rest follow in order. */
+static const BYTE scan_rows[4] = { 0x02, 0x10, 0x1e, 0x2c };
+
+static UINT scan_of_us(int us)
+{
+    int row, col;
+    return us_position(us, &row, &col) ? scan_rows[row] + (UINT)col : 0;
+}
+
+static int us_of_scan(DWORD scan)
+{
+    for (int row = 0; row < 4; row++)
+        if (scan >= scan_rows[row] && scan < scan_rows[row] + 10u)
+            return us_rows[row][scan - scan_rows[row]];
+    return 0;
+}
+
+/* Layout of the focused window: each thread has its own. */
+static bool key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    UINT scan = scan_of_us(us), vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+    UINT mapped = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout);
+    WCHAR c = (WCHAR)mapped, typed[4];
+    /* `mapped` is always Latin for letter keys, so ask what the key types. Not
+       for accent keys (top bit): that would change what the user types next. */
+    static const BYTE no_keys_down[256];
+    if (vk && !(mapped >> 31) &&
+        ToUnicodeEx(vk, scan, no_keys_down, typed, 4, 0, layout) == 1)
+        c = typed[0];
+    if (!vk || c <= ' ') return false;
+    CharLowerBuffW(&c, 1);
+    int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, out, CURUK_LABEL_MAX - 1, NULL, NULL);
+    out[n] = '\0';
+    return n > 0;
+}
+
+static int key_code(DWORD key, DWORD scan)
 {
     if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return (int)(key - VK_NUMPAD0 + '0');
     switch (key) {
@@ -316,6 +356,9 @@ static int key_code(DWORD key)
     case VK_SPACE: return ' ';
     default: break;
     }
+    int us = us_of_scan(scan);
+    if (us) return us;
+    /* No known position (injected without a scan code): go by the character. */
     UINT c = MapVirtualKeyA(key, MAPVK_VK_TO_CHAR);
     if (c >= 0x20 && c <= 0x7e) return (int)c;
     return 0;
@@ -338,7 +381,7 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
                     if (!open_held) PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
                     return 1;
                 }
-                int k = key_code(vk);
+                int k = key_code(vk, key->flags & LLKHF_EXTENDED ? 0 : key->scanCode);
                 if (k) {
                     swallowed[vk] = true;
                     PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)k, 0);
@@ -377,8 +420,10 @@ static bool parse_open(const char *binding, UINT *out_mods, UINT *out_key)
     else if (_stricmp(token, "return") == 0 || _stricmp(token, "enter") == 0) key = VK_RETURN;
     else if (token[0] && !token[1]) {
         SHORT mapped = VkKeyScanA(token[0]);
-        if (mapped == -1) return false;
-        key = LOBYTE(mapped);
+        /* A character the layout lacks, or only prints shifted: its US position. */
+        UINT scan = mapped == -1 || HIBYTE(mapped) ? scan_of_us(token[0]) : 0;
+        key = scan ? MapVirtualKeyA(scan, MAPVK_VSC_TO_VK) : LOBYTE(mapped);
+        if (!key || (mapped == -1 && !scan)) return false;
     } else return false;
     *out_mods = mods;
     *out_key = key;
@@ -454,6 +499,7 @@ static const struct platform_ops windows_ops = {
     .panel_acquire = panel_acquire,
     .panel_release = panel_release,
     .panel_show = panel_show,
+    .key_label = key_label,
     .panel_hide = panel_hide,
     .panel_draw = overlay_draw,
     .panel_frontmost = overlay_frontmost,
