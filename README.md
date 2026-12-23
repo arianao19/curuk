@@ -65,20 +65,23 @@ Settings live in one TOML file; see [example.toml](example.toml). On Wayland, bi
 
 ## Status
 
-Version 0.3.0. "Current" means this version of the source. "Earlier build" means the 2026-12-22 build, before the grid covered the whole screen; the current one has not been run there yet.
+Version 0.3.0. On each system below, a click logger checked click, right click, double-click, drag, scroll, `;`, `.` and counts at the exact pixel, unless noted.
 
-| System | Tested |
+| System | Tested on |
 | --- | --- |
-| macOS (Apple Silicon) | current: grid opens on a real machine, core tests |
-| Linux X11 | current: click, double-click, drag, scroll, `;`, `.`, counts and display switching under Xvfb and Xorg |
-| Linux Wayland | current: click and scroll on headless Sway |
-| Windows 11 | current: grid visible, click, right click, double-click, drag, scroll, `;` and `.` on a real PC (5120x2880, 200%) |
-| Windows XP | earlier build; current: cross-compiles |
-| Mac OS X 10.6, FreeBSD 15, OpenBSD 8, GNOME 50, KDE Plasma 6 | earlier build |
+| macOS (Apple Silicon) | real machine |
+| Mac OS X 10.6.8 | virtual machine |
+| Windows 11 | real PC, 5120x2880 at 200% |
+| Windows XP | virtual machine |
+| Linux X11 | Xvfb and Xorg, including two displays |
+| Linux Wayland | headless Sway and Labwc: click, scroll, `;`, `.` and counts |
+| GNOME 50, KDE Plasma 6 (portal build) | virtual machines; one button release was lost once on KDE and has not been reproduced |
+| FreeBSD 15, OpenBSD 8 | X11 checks under Xvfb |
 | NetBSD | CI build only |
 
 Known limits:
 
+- The grid follows the letters a key types, laid out for QWERTY. On Dvorak, Colemak or AZERTY every label works, but the cells no longer line up with the keys. On Linux and BSD, layouts without Latin letters (Russian, Greek, Arabic) cannot use the grid yet.
 - Wayland needs `zwlr_layer_shell_v1` and `zwlr_virtual_pointer_manager_v1`, or the RemoteDesktop portal in a build with `CURUK_WITH_PORTAL=1`.
 - X11 without a compositor cannot dim the screen behind the grid. Labels and lines still show.
 - Horizontal scroll needs Windows Vista or newer.
