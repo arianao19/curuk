@@ -14,6 +14,13 @@ public class Probe : Form {
   }
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] static extern uint MapVirtualKeyA(uint code, uint type);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Ansi)] static extern int GetClassNameA(IntPtr h, System.Text.StringBuilder s, int n);
+  static string ClassOf(IntPtr h) { var s = new System.Text.StringBuilder(99); GetClassNameA(h, s, 99); return s.ToString(); }
+  public static string Where() { return "under pointer " + ClassOf(WindowFromPoint(Cursor.Position)) + ", foreground " + ClassOf(GetForegroundWindow()); }
+  public static void Turn() { mouse_event(0x800, 0, 0, -120, UIntPtr.Zero); }
   public static void Key(byte vk, bool up) { keybd_event(vk, (byte)MapVirtualKeyA(vk, 0), up ? 2u : 0u, UIntPtr.Zero); }
 }
 "@
@@ -41,9 +48,13 @@ try {
   [Probe]::Wheel.Clear()
   [Probe]::Key($Shift, $false); Tap $J; Tap $L; [Probe]::Key($Shift, $true); Wait 300
   $w = [Probe]::Wheel -join ","
-  Check ($w -eq "v-1,h1") "Shift+j and Shift+l scroll down and right without Shift ($w)"
-  [Probe]::Key($H, $false); Wait 1300; $m = X; Wait 1000; $n = X; Wait 300
-  Check ((X) -eq $n) "without repeats a lost release ends the glide ($m, $n)"
+  [Probe]::Wheel.Clear(); [Probe]::Turn(); Wait 300
+  if ([Probe]::Wheel.Count) { Check ($w -eq "v-1,h1") "Shift+j and Shift+l scroll down and right without Shift ($w)" }
+  else { "skipped: this desktop delivers no wheel at all, not even ours ($([Probe]::Where()))" }
+  # h goes down and its release never comes. Were it still held, l would only cancel it.
+  [Probe]::Key($H, $false); Wait 2300; $m = X
+  [Probe]::Key($L, $false); Wait 700; $n = X; [Probe]::Key($L, $true)
+  Check ($n -gt ($m + 20)) "a lost release ends the glide ($m, then l to $n)"
   [Probe]::Key($H, $true); Tap 0x1B
 } finally {
   & $Exe quit; Wait 500
