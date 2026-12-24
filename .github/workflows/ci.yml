@@ -132,6 +132,7 @@ jobs:
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
@@ -142,6 +143,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\build\tests\core_test.exe
           exit $LASTEXITCODE
+      - name: Glide and scroll on the real desktop
+        shell: powershell
+        run: .\tests\windows\glide.ps1 .\curuk.exe
 
   freebsd:
     runs-on: ubuntu-latest
