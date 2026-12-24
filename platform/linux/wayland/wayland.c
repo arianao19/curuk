@@ -405,6 +405,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfa
     (void)d; (void)k; (void)s;
     if (g_overlay.surface && sf == g_overlay.surface) {
         g_overlay.keyboard_focus = false;
+        panel_key_up(0);
         /* Layer-shell surfaces are keyboard-interactive and lose focus by
            user action; xdg portal overlays are gated by the portal session,
            so focus loss closes them only once the session is gone. */
@@ -443,6 +444,8 @@ static int xkb_to_panel(xkb_keysym_t sym, xkb_keycode_t code)
     case XKB_KEY_Down: return 0x82;
     case XKB_KEY_Left: return 0x83;
     case XKB_KEY_Right: return 0x84;
+    case XKB_KEY_Page_Up: return KEY_PAGE_UP;
+    case XKB_KEY_Page_Down: return KEY_PAGE_DOWN;
     case XKB_KEY_space: return ' ';
     default: break;
     }
@@ -473,7 +476,14 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     uint32_t time, uint32_t key, uint32_t state)
 {
     (void)data; (void)kb; (void)serial; (void)time;
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_state || !panel_active)
+    if (!g_xkb_state || !panel_active)
+        return;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        int up = xkb_to_panel(xkb_state_key_get_one_sym(g_xkb_state, key + 8), key + 8);
+        if (up) panel_key_up(up);
+        return;
+    }
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
         return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_state, key + 8);
     int translated = xkb_to_panel(sym, key + 8);
@@ -484,7 +494,8 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
             translated = (unsigned char)buf[0];
     }
     if (translated)
-        panel_key(translated);
+        panel_key(translated | (xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT,
+            XKB_STATE_MODS_EFFECTIVE) > 0 ? KEY_SHIFT : 0));
 }
 
 static const struct wl_keyboard_listener kb_listener = {
@@ -1091,6 +1102,28 @@ static void wl_panel_release(void)
     overlay_destroy();
 }
 
+#define FRAME_MS 8
+static bool animating;
+static uint32_t frame_at;
+
+static void wl_panel_animate(bool on)
+{
+    animating = on;
+    frame_at = now_ms();
+}
+
+/* Move one frame when it is due; returns the poll timeout until the next. */
+static int glide_step(void)
+{
+    uint32_t now = now_ms(), dt = now - frame_at;
+    if (animating && dt >= FRAME_MS) {
+        frame_at = now;
+        panel_tick(dt / 1000.0);
+        dt = 0;
+    }
+    return animating ? (int)(FRAME_MS - dt) : -1;
+}
+
 static void wl_panel_draw(Rect rect) { (void)rect; if (panel_active) overlay_redraw_internal(); }
 /* Keyboard focus on the grid surface is the Wayland equivalent of frontmost:
    without it the layer surface no longer receives keys, so core actions are
@@ -1103,17 +1136,6 @@ static bool wl_panel_frontmost(void)
     return g_overlay.keyboard_focus;
 }
 
-static bool wl_hotkey_register(const char *keys, void (*cb)(void *), void *ud)
-{
-    (void)cb; (void)ud;
-    if (!keys || !keys[0])
-        LOG_INFO("keybindings.open is empty — daemon hotkey disabled; bind `curuk panel` in the compositor");
-    else
-        LOG_INFO("Wayland cannot grab '%s'; bind a compositor key to `curuk panel`", keys);
-    return true;
-}
-
-static void wl_hotkey_unregister_all(void) {}
 /* Wayland has no global grab; the desktop binds `curuk panel` instead. */
 static bool wl_rebind(const char *keys) { (void)keys; return true; }
 
@@ -1220,10 +1242,10 @@ static void wl_run(void)
            newest state now that release events were dispatched. */
         if (g_overlay.visible && g_overlay.configured && g_overlay.redraw_pending)
             overlay_redraw_internal();
-        int timeout = -1;
+        int timeout = glide_step();
         if (reshow) {
             reshow_step();
-            timeout = 10;
+            timeout = timeout < 0 ? 10 : timeout;
         }
         /* A roundtrip above may have queued events that poll() cannot see. */
         int queued = wl_display_dispatch_pending(g_display);
@@ -1252,12 +1274,11 @@ static const struct platform_ops wl_ops = {
     .mouse_dclick = wl_mouse_dclick,
     .mouse_scroll = wl_mouse_scroll,
     .mouse_drag = wl_mouse_drag,
-    .hotkey_register = wl_hotkey_register,
-    .hotkey_unregister_all = wl_hotkey_unregister_all,
     .panel_acquire = wl_panel_acquire,
     .key_label = wl_key_label,
     .panel_release = wl_panel_release,
     .panel_draw = wl_panel_draw,
+    .panel_animate = wl_panel_animate,
     .panel_frontmost = wl_panel_frontmost,
     .panel_scope = wl_panel_scope,
     .scope_is_output = true,

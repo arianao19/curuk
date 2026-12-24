@@ -84,6 +84,7 @@ struct Portal {
     bool last_split; /* last pointer_to needed the relative remainder */
     Step steps[PORTAL_STEPS]; /* ring: head is next to run */
     unsigned head, count;
+    unsigned tail_move; /* steps at the tail that are one plain move, else 0 */
     guint timer; /* armed for the head step's delay; holds a Portal ref */
     GPollFD pfds[PORTAL_POLL_MAX];
     int npfds;
@@ -554,6 +555,7 @@ step_push(Portal *p, Step st)
 {
     p->steps[(p->head + p->count) % PORTAL_STEPS] = st;
     p->count++;
+    p->tail_move = 0;
 }
 
 /* xdg-desktop-portal 1.21 drops absolute motion outside the reported stream
@@ -605,8 +607,14 @@ bool
 portal_move(Portal *p, double x, double y)
 {
     double sx, sy;
-    if (!stream_point(p, x, y, &sx, &sy) || !steps_room(p, 2)) return false;
+    if (!stream_point(p, x, y, &sx, &sy)) return false;
+    /* Frames of a glide come faster than split moves can be sent: a move that
+       has not started gives way to the newer one. */
+    if (p->tail_move && p->count > p->tail_move) p->count -= p->tail_move;
+    if (!steps_room(p, 2)) return false;
+    unsigned before = p->count;
     pointer_to(p, 0, sx, sy);
+    p->tail_move = p->count - before;
     steps_kick(p);
     return true;
 }

@@ -7,9 +7,9 @@ curuk is a keyboard-driven mouse pointer and scroll daemon for desktop windows.
 Core model:
 
 1. One global hotkey (default `alt+;`, Option+; on macOS) or `curuk panel` opens a 5x4 grid over the whole display under the cursor; on Wayland the grid covers the chosen output.
-2. Each letter (`qwert asdfg zxcvb nuiop`, row-major, case-insensitive) selects one of 20 regions; the active region is redrawn with the same 20 labels. Repeat until the aim crosshair sits on the target. `h`, `j`, `k`, `l` are reserved for scrolling. Keys are matched by position and named here as on a US keyboard; the labels show what your layout prints on them. If a label cannot be shown, the US letter appears. The hotkey is the key that prints its character, or its US position if none does.
-3. Arrow keys nudge the aim one pixel; Backspace undoes one letter; Enter clicks the aim once at least one letter is chosen; Esc exits.
-4. `h`/`j`/`k`/`l` scroll at the crosshair immediately, including before any letter. The pointer is moved to the aim only when a scroll or click is sent, and the display/output is re-validated first.
+2. Each letter (`qwert asdfg zxcvb nuiop`, row-major, case-insensitive) selects one of 20 regions; the active region is redrawn with the same 20 labels. Repeat until the aim crosshair sits on the target. `h`, `j`, `k`, `l` are reserved for moving. Keys are matched by position and named here as on a US keyboard; the labels show what your layout prints on them. If a label cannot be shown, the US letter appears. The hotkey is the key that prints its character, or its US position if none does.
+3. `h`/`j`/`k`/`l` or the arrows move the pointer: one pixel per tap, and a held key glides. Backspace undoes one letter; Enter clicks the aim after a letter or a move; Esc exits.
+4. Shift with a movement key scrolls that way at the crosshair, including before any letter. Letters only aim; the pointer goes to the aim when a move, scroll or click is sent, and the display/output is re-validated first.
 
 ## 2. Platform Support
 
@@ -122,13 +122,13 @@ curuk quit
 Open with the hotkey or `curuk panel`. Opening again while visible closes the grid.
 
 - `q w e r t` / `a s d f g` / `z x c v b` / `n u i o p` pick a cell in the active region, row-major; the active region becomes that cell and the labels redraw there.
-- Arrows (`0x81-0x84`, or arrow keys on every backend) move the crosshair one pixel inside the active region, at any depth.
-- Enter moves the real pointer to the displayed crosshair and clicks the left button, once at least one letter has been chosen.
-- `m` right-clicks (opens a context menu) and `y` double-clicks at the same crosshair, once at least one letter has been chosen; both close the grid and pass the same scope check as Enter. Middle click is not bound in the grid; use `curuk middle_click`.
-- Backspace undoes the last letter (and its aim); nudges do not consume the undo stack.
-- `h`/`j`/`k`/`l` scroll left/down/up/right at the crosshair by `scroll_step`, available immediately. They never click and do not close the grid; the crosshair stays where it was.
-- `;` left-clicks at the crosshair, once a letter has been chosen, and starts over with the grid still open. `.` repeats the last click, right click, double-click or drag at the same screen point and closes; it needs no letter and does nothing before the first action or when that point is off every display.
-- Digits set a count (up to 99) for the next scroll or arrow nudge: `5j` scrolls five steps, `20` then Right moves 20 pixels. Any other key drops the count.
+- `h`/`j`/`k`/`l` or the arrows move the crosshair and the real pointer, anywhere in the grid. A tap is one pixel. A key held longer than 0.2 s glides: slow at first, then faster, about 1.5 s across any display; two keys go diagonally, and the letters hide until the key is released. Leaving the chosen cell brings the whole grid back.
+- Enter moves the real pointer to the displayed crosshair and clicks the left button, after a letter or a move.
+- `m` right-clicks (opens a context menu) and `y` double-clicks at the same crosshair, after a letter or a move; both close the grid and pass the same scope check as Enter. Middle click is not bound in the grid; use `curuk middle_click`.
+- Backspace undoes the last letter (and its aim); moves inside the cell do not consume the undo stack.
+- Shift+`h`/`j`/`k`/`l` or Shift+arrows scroll left/down/up/right at the crosshair by `scroll_step`; Page Up and Page Down (fn+Up/Down on a MacBook) scroll vertically. They never click and do not close the grid; the crosshair stays where it was. The application does not see the Shift.
+- `;` left-clicks at the crosshair, after a letter or a move, and starts over with the grid still open. `.` repeats the last click, right click, double-click or drag at the same screen point and closes; it needs no letter and does nothing before the first action or when that point is off every display.
+- Digits set a count (up to 99) for the next move or scroll: `20l` moves 20 pixels, `5` then Shift+`j` scrolls five steps. Any other key drops the count.
 - Drag: pick the start with a letter, press Tab to anchor it (the grid resets so the drop can be anywhere; Space first for another display), pick the drop with letters, then press Return to emit one left-button drag from the anchor to the drop. Esc cancels.
 - Space restarts the grid on the next display (macOS, Windows, X11/BSD; no-op with one display and on Wayland).
 - Esc closes the grid without moving the pointer. Holding it does not repeat into the app behind.

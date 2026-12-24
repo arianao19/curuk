@@ -1,5 +1,5 @@
 #!/bin/sh
-# X11 smoke: grid keys, in-grid h/j/k/l scroll at the aimed point, and click.
+# X11 smoke: grid keys, in-grid Shift+h/j/k/l scroll at the aimed point, and click.
 set -eu
 runtime=$(mktemp -d)
 export XDG_RUNTIME_DIR="$runtime" CURUK_BACKEND=x11 CURUK_LOG=debug
@@ -52,9 +52,11 @@ xdotool key s
 sleep 0.2
 test "$(coords)" = 180,160
 if grep -q 'ButtonPress' "$runtime/mouse.log"; then echo 'button emitted before action' >&2; exit 1; fi
-# j scrolls down at the aim (Button5 = wheel down), no click.
-xdotool key j
+# Shift+j scrolls down at the aim (Button5 = wheel down), no click, and the
+# application must not see the Shift.
+xdotool keydown shift key j keyup shift
 wait_for grep -q 'button 5,' "$runtime/mouse.log"
+if grep 'button 5,' "$runtime/mouse.log" | grep -q 'state 0x1,'; then echo 'Shift leaked into scroll' >&2; exit 1; fi
 if grep -q 'button 1' "$runtime/mouse.log"; then echo 'click emitted by scroll' >&2; exit 1; fi
 # Return clicks the current aim (Button1) and closes the grid.
 xdotool key Return
@@ -154,7 +156,7 @@ start=$(snap)
 xdotool key s semicolon s semicolon
 wait_events stay 1 2
 start=$(snap)
-xdotool key s 3 j Escape
+xdotool key s 3 Next Escape
 wait_events count 5 9
 # A held hotkey opens once, and held again closes once without reopening.
 sleep 0.2

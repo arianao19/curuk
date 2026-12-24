@@ -33,7 +33,7 @@ Park; Hot; Start-Sleep -m 1500; $h = [K]::FindWindow("Curuk.Overlay", [NullStrin
 foreach ($it in $Seq.Split(" ")) { $k, $a = $it.Split(":")
   Park; Hot; Start-Sleep -m 500; if ($a -ne "r") { Tap ([byte][char]$k.ToUpper()); Start-Sleep -m 400 }
   switch ($a) { "e" { Tap 0x0D } "m" { Tap 0x4D; Start-Sleep -m 300; Tap 0x1B } "y" { Tap 0x59 } "r" { Tap 0xBE } "s" { Tap 0xBA; Start-Sleep -m 900; Tap ([byte][char]$k.ToUpper()); Tap 0xBA; Start-Sleep -m 300; Tap 0x1B }
-    "c" { Tap 0x33; Tap 0x4A; Start-Sleep -m 400; Tap 0x1B } "d" { Tap 0x09; Start-Sleep -m 300; Tap 0x54; Start-Sleep -m 300; Tap 0x0D }
-    "j" { Tap 0x4A; Start-Sleep -m 400; Tap 0x1B } "k" { Tap 0x4B; Start-Sleep -m 400; Tap 0x1B } }
+    "c" { Tap 0x33; Tap 0x22; Start-Sleep -m 400; Tap 0x1B } "d" { Tap 0x09; Start-Sleep -m 300; Tap 0x54; Start-Sleep -m 300; Tap 0x0D }
+    "j" { Tap 0x22; Start-Sleep -m 400; Tap 0x1B } "k" { Tap 0x21; Start-Sleep -m 400; Tap 0x1B } }
   Start-Sleep -m 1200 }
 "done" | Add-Content "$Dir\drv.log"

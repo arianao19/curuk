@@ -519,9 +519,16 @@ config_set(const char *path, const char *section, const char *key, const char *v
         /* Refuse to install a file the loader would reject. */
         Config check;
         config_defaults(&check);
-        ok = ok && config_load(&check, tmp) && replace_file(tmp, path);
-        if (!ok)
+        if (ok && !config_load(&check, tmp)) {
+            ok = false;
+            errno = EINVAL; /* no call failed; what is there is stale */
+        }
+        ok = ok && replace_file(tmp, path);
+        if (!ok) {
+            int err = errno;
             remove(tmp);
+            errno = err;
+        }
     }
     free(out.p);
     if (!ok)

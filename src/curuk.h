@@ -67,13 +67,14 @@ struct platform_ops {
        native drag. Returns false when any native step failed; the backend
        still releases the button it pressed before returning. */
     bool (*mouse_drag)(double x0, double y0, double x1, double y1);
-    bool (*hotkey_register)(const char *keys, void (*cb)(void *), void *ud);
-    void (*hotkey_unregister_all)(void);
     void (*panel_acquire)(void);
     void (*panel_release)(void);
     void (*panel_show)(Rect screen);
     void (*panel_hide)(void);
     void (*panel_draw)(Rect screen);
+    /* Start or stop calling panel_tick once per frame. A backend that sets this
+       also reports releases through panel_key_up; NULL: one step per press or repeat. */
+    void (*panel_animate)(bool on);
     /* What the user's layout prints on the key at US position `us`, as UTF-8.
        False or NULL op: the US character is shown. */
     bool (*key_label)(char us, char out[CURUK_LABEL_MAX]);

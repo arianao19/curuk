@@ -23,16 +23,16 @@ I wanted to keep my hands on the keyboard, partly for speed and partly to give m
 | Enter / `m` / `y` | left click / right click / double-click |
 | `;` | left click and keep the grid open for the next one |
 | `.` | repeat the last click or drag at the same point; no letter needed |
-| `h` `j` `k` `l` | scroll left / down / up / right |
-| `1`-`99` | count for the next scroll or arrow nudge: `5j`, `20→` |
-| arrows | move the crosshair one pixel |
+| `h` `j` `k` `l` or arrows | move the pointer: tap for one pixel, hold to glide |
+| Shift + those | scroll that way; Page Up / Page Down also work |
+| `1`-`99` | count for the next move or scroll: `20l`, `5` Shift+`j` |
 | Tab | mark the start of a drag; pick the end, then Enter |
 | Space | next display (not on Wayland) |
 | Backspace / Esc | undo one letter / close |
 
 Keys work by position, and the grid shows what your own layout prints on them, so its shape is the same on QWERTY, Dvorak, AZERTY, Russian or Arabic. The keys above are named as on a US keyboard.
 
-Clicks need at least one letter first. The real pointer stays put until you click, drag or scroll.
+Clicks need a letter or a move first. Letters only aim: the real pointer stays put until you move, click, drag or scroll.
 
 ## Build
 

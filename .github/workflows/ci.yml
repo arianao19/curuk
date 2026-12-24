@@ -42,6 +42,23 @@ jobs:
           sudo apt-get install -y sway wtype
           timeout 30s sh scripts/smoke-wayland.sh
 
+  sanitizers:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang pkg-config libx11-dev libxext-dev libxinerama-dev libxtst-dev libcairo2-dev
+      - name: Core tests under ASan and UBSan
+        run: make test CC="clang -fsanitize=address,undefined -fno-sanitize-recover=all"
+      - name: Fuzz the IPC and config parsers
+        run: |
+          fuzz="clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Isrc tests/fuzz/fuzz.c"
+          $fuzz src/ipc_parse.c -o build/fuzz-ipc -lm
+          $fuzz -DFUZZ_CONFIG src/config.c src/log.c -o build/fuzz-config
+          build/fuzz-ipc -max_total_time=60 -close_fd_mask=2
+          build/fuzz-config -max_total_time=60 -close_fd_mask=2
 
   macos:
     strategy:

@@ -13,7 +13,7 @@
 open = "alt+;"
 
 [general]
-# Steps per h/j/k/l scroll key press inside the grid (1-64).
+# Steps per scroll key press (Shift+h/j/k/l) inside the grid (1-64).
 scroll_step = 3
 # Apps the grid must not open over, at most 8. The list may span lines.
 # excluded_apps = ["KeePassXC"]

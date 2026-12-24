@@ -65,5 +65,16 @@ test "$(keys KeyPress)" = 'x ' || fail "after Esc the window got: $(keys KeyPres
 ./curuk panel; wait_for shown
 xdotool keydown Escape; sleep 0.1; xdotool key a; xdotool keyup Escape; xdotool key b; sleep 0.2
 test "$(keys KeyPress)" = 'x a b ' || fail "rollover gave: $(keys KeyPress)"
+
+# A held movement key glides, stops on release, and a tap is one pixel.
+at() { xdotool getmouselocation --shell | sed -n 's/^X=//p'; }
+xdotool mousemove 100 300; ./curuk panel; wait_for shown
+xdotool key l; sleep 0.3; test "$(at)" = 101 || fail "tap moved to $(at)"
+xdotool keydown l; sleep 0.5; a=$(at); sleep 0.3; b=$(at); xdotool keyup l; sleep 0.1; c=$(at); sleep 0.3
+test "$a" -gt 105 && test $((b - a)) -gt $((a - 102)) || fail "glide went 102, $a, $b"
+test "$(at)" = "$c" || fail 'the glide went on after the release'
+xdotool keydown h; sleep 2.2; test "$(at)" = 0 || fail "the edge is at $(at)"
+xdotool key Escape; xdotool keyup h; sleep 0.2
+if shown; then fail 'Esc during a glide did not close the grid'; fi
 finish
-echo 'Verified the keyboard is taken only while the grid is open'
+echo 'Verified the keyboard is taken only while the grid is open, and gliding'

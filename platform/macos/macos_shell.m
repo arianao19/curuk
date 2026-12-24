@@ -477,7 +477,7 @@ button(NSView *v, NSString *title, NSRect r, id target, SEL action, NSString *ke
     [stepper setTarget:self];
     [stepper setAction:@selector(stepped:)];
     [v addSubview:stepper];
-    label(v, @"Lines per h/j/k/l press (1-64).", NSMakeRect(cx + 80, 308, 220, 16), true);
+    label(v, @"Lines per Shift+h/j/k/l (1-64).", NSMakeRect(cx + 80, 308, 220, 16), true);
 
     label(v, @"Excluded apps:", NSMakeRect(lx, 270, lw, 20), false);
     NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(cx, 196, 290, 94)] autorelease];

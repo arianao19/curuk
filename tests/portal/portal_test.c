@@ -180,6 +180,14 @@ main(void)
             pump(p, 200);
             check(log_count(" 1279 799") >= 1 && log_count(" 360.5 300.5") >= 1,
                   "absolute clamped, remainder relative");
+            /* A glide: far more moves than the queue holds, the last one wins. */
+            bool all = true;
+            int before = log_count("NotifyPointerMotionAbsolute ");
+            for (int i = 0; i < 200; i++) all = portal_move(p, 1000 + i, 700) && all;
+            check(all, "no move of a glide is refused");
+            pump(p, 200);
+            check(log_count("NotifyPointerMotionAbsolute ") - before <= 3, "stale moves are not sent");
+            check(log_count(" 559.5 300.5") == 1, "the last move arrives"); /* (1199 * 2 - 1279) / 2 */
         }
         if (strcmp(mode, "revoke") == 0) {
             check(trigger_revoke(), "revoke trigger sent");

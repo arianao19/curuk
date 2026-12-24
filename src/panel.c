@@ -19,7 +19,10 @@ static struct {
     bool drag_anchored;
     int dx, dy;
     char labels[PANEL_REGIONS][CURUK_LABEL_MAX];
-    int count; /* digits typed so far; multiplies the next scroll or nudge */
+    int count; /* digits typed so far; multiplies the next scroll or move */
+    bool moved; /* the aim was placed by hand, so a click needs no letter */
+    unsigned held; /* movement keys that are down, see move_bit */
+    double glide, fx, fy; /* seconds held; fractions of a point not moved yet */
 } s;
 
 /* Last click or drag, for '.'. Outlives the grid. */
@@ -31,6 +34,9 @@ static struct {
 
 /* Bounds a typo; X11 sends one event per wheel step. */
 #define COUNT_MAX 99
+
+/* A tap moves one point; a key held longer than this glides (seconds). */
+#define GLIDE_DELAY 0.2
 
 static const uint32_t C_INK = 0xFFEEF4FA;
 static const uint32_t C_ACCENT = 0xFFFFB86C;
@@ -144,6 +150,7 @@ aim_center(void)
 {
     s.ax = s.area.x + s.area.w / 2;
     s.ay = s.area.y + s.area.h / 2;
+    s.moved = false;
 }
 
 static int
@@ -152,9 +159,24 @@ step(void)
     return g_cfg.scroll_step > 0 && g_cfg.scroll_step <= 64 ? g_cfg.scroll_step : 3;
 }
 
+static bool
+gliding(void)
+{
+    return s.held && s.glide > GLIDE_DELAY;
+}
+
+static void
+glide_stop(void)
+{
+    if (s.held && g_ops->panel_animate)
+        g_ops->panel_animate(false);
+    s.held = 0;
+}
+
 static void
 close_panel(void)
 {
+    glide_stop();
     s.visible = false;
     s.depth = 0;
     s.drag_anchored = false;
@@ -363,20 +385,80 @@ next_screen(void)
     return true;
 }
 
-/* Move the aim n pixels, clamped to the active region. */
-static bool
-nudge(int key, int n)
+/* One bit per movement key: up, down, left, right for the arrows, then the same
+   for k j h l, so that letting go of one of a pair keeps the other. */
+static unsigned
+move_bit(int key)
 {
-    int right = s.area.x + s.area.w - 1, bottom = s.area.y + s.area.h - 1;
-    int nx = s.ax + (key == 0x84 ? n : key == 0x83 ? -n : 0);
-    int ny = s.ay + (key == 0x82 ? n : key == 0x81 ? -n : 0);
-    nx = nx < s.area.x ? s.area.x : nx > right ? right : nx;
-    ny = ny < s.area.y ? s.area.y : ny > bottom ? bottom : ny;
+    if (key >= KEY_UP && key <= KEY_RIGHT)
+        return 1u << (key - KEY_UP);
+    switch (key) {
+    case 'k': case 'K': return 1u << 4;
+    case 'j': case 'J': return 1u << 5;
+    case 'h': case 'H': return 1u << 6;
+    case 'l': case 'L': return 1u << 7;
+    }
+    return 0;
+}
+
+static void
+move_dir(unsigned bits, int *dx, int *dy)
+{
+    bits |= bits >> 4;
+    *dy = !!(bits & 2) - !!(bits & 1);
+    *dx = !!(bits & 8) - !!(bits & 4);
+}
+
+static CurukBox
+whole_grid(void)
+{
+    return s.depth > 0 ? s.undo[0] : s.area;
+}
+
+/* Move the aim and the pointer, clamped to the whole grid. Leaving the chosen
+   cell returns to the whole grid. */
+static bool
+move_aim(int dx, int dy)
+{
+    CurukBox g = whole_grid();
+    int right = g.x + g.w - 1, bottom = g.y + g.h - 1;
+    int nx = s.ax + dx, ny = s.ay + dy;
+    nx = nx < g.x ? g.x : nx > right ? right : nx;
+    ny = ny < g.y ? g.y : ny > bottom ? bottom : ny;
     if (nx == s.ax && ny == s.ay)
         return false;
     s.ax = nx;
     s.ay = ny;
+    s.moved = true;
+    if (nx < s.area.x || ny < s.area.y || nx >= s.area.x + s.area.w || ny >= s.area.y + s.area.h) {
+        s.area = g;
+        s.depth = 0;
+    }
+    if (g_ops->mouse_move)
+        g_ops->mouse_move(nx, ny);
     return true;
+}
+
+static bool
+move_press(int key, int n)
+{
+    unsigned bit = move_bit(key);
+    if (g_ops->panel_animate && (s.held & bit))
+        return false; /* key repeat; panel_tick does the moving */
+    if (!scope_valid()) {
+        close_panel();
+        return false;
+    }
+    if (g_ops->panel_animate) {
+        if (!s.held) {
+            s.glide = s.fx = s.fy = 0;
+            g_ops->panel_animate(true);
+        }
+        s.held |= bit;
+    }
+    int dx, dy;
+    move_dir(bit, &dx, &dy);
+    return move_aim(dx * n, dy * n);
 }
 
 static bool
@@ -403,13 +485,29 @@ grid_reset(void)
     if (s.depth > 0)
         s.area = s.undo[0];
     s.depth = 0;
+    s.moved = false;
+}
+
+/* Shift and a movement key: scroll that way (dx>0 right, dy>0 down). */
+static bool
+scroll_press(int key, int n)
+{
+    bool was = gliding();
+    glide_stop();
+    int dx, dy;
+    move_dir(move_bit(key), &dx, &dy);
+    if (!s.drag_anchored)
+        act_scroll((double)dx * step() * n, (double)dy * step() * n);
+    return was;
 }
 
 /* One grid key; true when the grid must redraw. */
 static bool
 grid_key(int key)
 {
-    int low = key | 0x20;
+    bool shift = key & KEY_SHIFT;
+    key &= ~KEY_SHIFT;
+    int low = key >= 'A' && key <= 'Z' ? key | 0x20 : key;
     bool enter = key == '\r' || key == '\n';
     if (key == 27) {
         close_panel();
@@ -425,8 +523,8 @@ grid_key(int key)
     s.count = 0;
     if (key == ' ')
         return next_screen();
-    if (key >= 0x81 && key <= 0x84)
-        return nudge(key, n);
+    if (move_bit(key))
+        return shift ? scroll_press(key, n) : move_press(key, n);
     if (key == 127 || key == 8) {
         if (s.depth <= 0)
             return false;
@@ -448,16 +546,13 @@ grid_key(int key)
         close_panel();
         return false;
     }
-    /* h/j/k/l scroll (dx>0 right, dy>0 down); labels are case-insensitive. */
-    if (low == 'h') { act_scroll(-(double)step() * n, 0); return false; }
-    if (low == 'l') { act_scroll((double)step() * n, 0); return false; }
-    if (low == 'k') { act_scroll(0, -(double)step() * n); return false; }
-    if (low == 'j') { act_scroll(0, (double)step() * n); return false; }
-    /* Keys below are excluded from PANEL_KEYS. Clicks need a letter first; '.'
-       does not, it reuses the last point. */
+    if (key == KEY_PAGE_UP) { act_scroll(0, -(double)step() * n); return false; }
+    if (key == KEY_PAGE_DOWN) { act_scroll(0, (double)step() * n); return false; }
+    /* Keys below are excluded from PANEL_KEYS. Clicks need a letter or a move
+       first; '.' does not, it reuses the last point. */
     if (key == '.') { act_repeat(); return false; }
     if (enter || low == 'm' || low == 'y' || key == ';' || key == DRAG_KEY) {
-        if (s.depth <= 0)
+        if (s.depth <= 0 && !s.moved)
             return false;
         if (enter || low == 'm' || low == 'y') {
             act_confirm(low == 'm' ? MOUSE_RIGHT : MOUSE_LEFT, low == 'y');
@@ -498,6 +593,56 @@ panel_key(int key)
     if (g_ops->panel_frontmost && !g_ops->panel_frontmost())
         return;
     if (grid_key(key) && s.visible)
+        redraw();
+}
+
+void
+panel_key_up(int key)
+{
+    unsigned bit = key ? move_bit(key) : s.held;
+    if (!(s.held & bit))
+        return;
+    bool was = gliding();
+    if (s.held != bit) {
+        s.held &= ~bit;
+        return;
+    }
+    glide_stop();
+    if (was)
+        redraw(); /* the labels come back */
+}
+
+/* Speed is in grid lengths per second, so crossing any display takes about
+   1.5 s: slow enough at first to place, then quadratic. */
+void
+panel_tick(double dt)
+{
+    if (!s.held || !(dt > 0))
+        return;
+    if (g_ops->panel_frontmost && !g_ops->panel_frontmost()) {
+        glide_stop();
+        return;
+    }
+    if (dt > 0.05)
+        dt = 0.05; /* after a stall, do not jump */
+    bool was = gliding();
+    s.glide += dt;
+    if (!gliding())
+        return;
+    double t = s.glide - GLIDE_DELAY;
+    double speed = 0.05 + 1.5 * t * t;
+    if (speed > 2.5)
+        speed = 2.5;
+    CurukBox g = whole_grid();
+    int dx, dy;
+    move_dir(s.held, &dx, &dy);
+    double d = speed * (g.w > g.h ? g.w : g.h) * dt * (dx && dy ? 0.7071 : 1);
+    s.fx += dx * d;
+    s.fy += dy * d;
+    int mx = (int)s.fx, my = (int)s.fy;
+    s.fx -= mx;
+    s.fy -= my;
+    if (move_aim(mx, my) || !was)
         redraw();
 }
 
@@ -546,7 +691,9 @@ panel_extent(void)
     double u = platform_draw_scale();
     double pad = 2 * u + 2; /* 2u border stroke plus antialiasing */
     Rect r = { s.area.x - pad, s.area.y - pad, s.area.w + 2 * pad, s.area.h + 2 * pad };
-    if (s.area.w > 1 || s.area.h > 1) {
+    if (gliding()) {
+        r = (Rect){ s.ax, s.ay, 1, 1 }; /* only the marks below */
+    } else if (s.area.w > 1 || s.area.h > 1) {
         /* Labels on zoomed cells are wider than the cell and overhang the region. */
         double tw, th;
         label_size(s.area, u, &tw, &th);
@@ -577,15 +724,17 @@ panel_draw(Rect screen)
     /* Cell lines, while cells are clearly larger than their labels. */
     double tw0, th0;
     label_size(a, u, &tw0, &th0);
-    if (a.w >= 2 * tw0 * PANEL_COLS && a.h >= 1.5 * th0 * PANEL_ROWS) {
+    bool cells = !gliding(); /* only the crosshair while it glides */
+    if (cells && a.w >= 2 * tw0 * PANEL_COLS && a.h >= 1.5 * th0 * PANEL_ROWS) {
         int t = (int)(u + 0.5);
         for (int i = 1; i < PANEL_COLS; i++)
             platform_draw_fill_rect((Rect){ split_start(a.x, a.w, i, PANEL_COLS), a.y, t, a.h }, C_ACCENT);
         for (int i = 1; i < PANEL_ROWS; i++)
             platform_draw_fill_rect((Rect){ a.x, split_start(a.y, a.h, i, PANEL_ROWS), a.w, t }, C_ACCENT);
     }
-    platform_draw_rect((Rect){ a.x, a.y, a.w, a.h }, C_ACCENT, 2 * u);
-    if (s.area.w > 1 || s.area.h > 1) {
+    if (cells)
+        platform_draw_rect((Rect){ a.x, a.y, a.w, a.h }, C_ACCENT, 2 * u);
+    if (cells && (s.area.w > 1 || s.area.h > 1)) {
         double tw, th;
         double fs = label_size(a, u, &tw, &th);
         for (int i = 0; i < PANEL_REGIONS; i++) {

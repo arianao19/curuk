@@ -854,7 +854,7 @@ on_activate(GtkApplication *app, gpointer ud)
     gtk_widget_set_halign(f->step, GTK_ALIGN_START);
     row_label(grid, "_Scroll step:", f->step, 2);
     gtk_grid_attach(GTK_GRID(grid), f->step, 1, 2, 1, 1);
-    hint(grid, "Lines per h/j/k/l press (1-64).", 1, 3);
+    hint(grid, "Lines per Shift+h/j/k/l (1-64).", 1, 3);
 
     f->apps = gtk_text_view_new();
     char text[CURUK_EXCLUDED_MAX * (CURUK_APP_MAX + 1)];

@@ -2,6 +2,9 @@
  * platform/linux/x11/x11.c - Linux/BSD X11 backend
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __OpenBSD__
+#define _BSD_SOURCE /* pledge, unveil */
+#endif
 
 #include "curuk.h"
 #include "config.h"
@@ -35,6 +38,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <strings.h>
+#include <time.h>
 
 static Display *dpy;
 static int screen;
@@ -167,9 +171,13 @@ static void overlay_create(void)
 /* Last display rect from the core; Expose redraws reuse it. */
 static Rect panel_screen;
 
-static void overlay_draw(void)
+static Rect painted; /* panel_extent() of the last draw */
+
+static void overlay_draw(bool full)
 {
     if (!overlay || !cr) return;
+    Rect now = panel_extent(), r = full ? panel_screen : rect_union(painted, now);
+    painted = now;
     if (!composited) {
         mark_count = 0;
         panel_draw(panel_screen);
@@ -177,12 +185,23 @@ static void overlay_draw(void)
         mark_count = -1;
     }
     cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    if (full) {
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+    }
+    double x0 = floor(r.x), y0 = floor(r.y);
+    cairo_rectangle(cr, x0, y0, ceil(r.x + r.w) - x0, ceil(r.y + r.h) - y0);
+    cairo_clip(cr);
+    cairo_push_group(cr); /* the window never shows a half-drawn frame */
+    set_argb(cr, (uint32_t)PANEL_SCRIM_ALPHA << 24);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    panel_draw(panel_screen);
+    cairo_pop_group_to_source(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint(cr);
     cairo_restore(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    x11_fill(panel_screen, (uint32_t)PANEL_SCRIM_ALPHA << 24);
-    panel_draw(panel_screen);
     cairo_surface_flush(surface);
     XFlush(dpy);
 }
@@ -225,7 +244,7 @@ static void x11_panel_show(Rect bounds)
         XShapeCombineMask(dpy, overlay, ShapeBounding, 0, 0, None, ShapeSet);
     XMapRaised(dpy, overlay);
     XRaiseWindow(dpy, overlay);
-    overlay_draw();
+    overlay_draw(true);
     XFlush(dpy);
 }
 
@@ -238,7 +257,37 @@ static void x11_panel_hide(void)
 static void x11_panel_draw(Rect rect)
 {
     panel_screen = rect;
-    overlay_draw();
+    overlay_draw(false);
+}
+
+#define FRAME_MS 8
+static bool animating;
+static double frame_at; /* ms */
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static void x11_panel_animate(bool on)
+{
+    animating = on;
+    frame_at = now_ms();
+}
+
+/* Move one frame when it is due; returns the poll timeout until the next. */
+static int glide_step(void)
+{
+    double now = now_ms(), dt = now - frame_at;
+    if (animating && dt >= FRAME_MS) {
+        frame_at = now;
+        panel_tick(dt / 1000);
+        XSync(dpy, False); /* a slow server must not queue frames past the release */
+        dt = 0;
+    }
+    return animating ? (int)ceil(FRAME_MS - dt) : -1;
 }
 
 static bool x11_panel_frontmost(void)
@@ -345,8 +394,24 @@ static bool x11_mouse_drag(double x0, double y0, double x1, double y1)
     return ok;
 }
 
+/* Applications scroll sideways when Shift is held, so lift it for the wheel. */
+static void
+fake_shift(const KeyCode code[2], const bool down[2], Bool press)
+{
+    for (int i = 0; i < 2; i++)
+        if (down[i])
+            XTestFakeKeyEvent(dpy, code[i], press, 0);
+}
+
 static void x11_mouse_scroll(double dx, double dy)
 {
+    char keys[32];
+    XQueryKeymap(dpy, keys);
+    const KeyCode shift[2] = { XKeysymToKeycode(dpy, XK_Shift_L), XKeysymToKeycode(dpy, XK_Shift_R) };
+    bool down[2];
+    for (int i = 0; i < 2; i++)
+        down[i] = shift[i] && (keys[shift[i] / 8] >> (shift[i] % 8) & 1);
+    fake_shift(shift, down, False);
     int ny = (int)dy, nx = (int)dx;
     for (int i = 0; i < ny; i++) {
         XTestFakeButtonEvent(dpy, Button5, True, 0);
@@ -364,6 +429,7 @@ static void x11_mouse_scroll(double dx, double dy)
         XTestFakeButtonEvent(dpy, 6u, True, 0);
         XTestFakeButtonEvent(dpy, 6u, False, 0);
     }
+    fake_shift(shift, down, True);
     XFlush(dpy);
 }
 
@@ -427,6 +493,8 @@ parse_open_key(const char *keys, unsigned *mods_out, KeyCode *code_out)
     case 0x82: ks = XK_Down; break;
     case 0x83: ks = XK_Left; break;
     case 0x84: ks = XK_Right; break;
+    case KEY_PAGE_UP: ks = XK_Prior; break;
+    case KEY_PAGE_DOWN: ks = XK_Next; break;
     default: break;
     }
     if (ks == NoSymbol) return false;
@@ -581,6 +649,8 @@ static int xkey_to_panel(KeySym ks, unsigned int state, unsigned int code)
     case XK_Down: return 0x82;
     case XK_Left: return 0x83;
     case XK_Right: return 0x84;
+    case XK_Prior: return KEY_PAGE_UP;
+    case XK_Next: return KEY_PAGE_DOWN;
     case XK_space: case XK_KP_Space: return ' ';
     default: break;
     }
@@ -630,7 +700,7 @@ static void dispatch_xevent(XEvent *ev)
         XLookupString(&ev->xkey, text, sizeof text, &ks, NULL);
         int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask), ev->xkey.keycode);
         dismiss_code = key == 27 ? (KeyCode)ev->xkey.keycode : 0;
-        if (key) panel_key(key);
+        if (key) panel_key(key | (ev->xkey.state & ShiftMask ? KEY_SHIFT : 0));
         break;
     }
     case MappingNotify:
@@ -638,6 +708,8 @@ static void dispatch_xevent(XEvent *ev)
         load_key_positions();
         break;
     case KeyRelease:
+        if (animating)
+            panel_key_up(xkey_to_panel(XLookupKeysym(&ev->xkey, 0), 0, ev->xkey.keycode));
         if (dismiss_code && ev->xkey.keycode == dismiss_code) {
             dismiss_code = 0;
             if (g_mode != MODE_PANEL) {
@@ -651,7 +723,7 @@ static void dispatch_xevent(XEvent *ev)
         close_on_release = false;
         break;
     case Expose:
-        if (ev->xexpose.count == 0) overlay_draw();
+        if (ev->xexpose.count == 0) overlay_draw(true);
         break;
     default: break;
     }
@@ -674,14 +746,13 @@ static struct platform_ops x11_ops = {
     .mouse_dclick = x11_mouse_dclick,
     .mouse_scroll = x11_mouse_scroll,
     .mouse_drag = x11_mouse_drag,
-    .hotkey_register = x11_hotkey_register,
-    .hotkey_unregister_all = x11_hotkey_unregister_all,
     .panel_acquire = x11_panel_acquire,
     .panel_release = x11_panel_release,
     .panel_show = x11_panel_show,
     .key_label = x11_key_label,
     .panel_hide = x11_panel_hide,
     .panel_draw = x11_panel_draw,
+    .panel_animate = x11_panel_animate,
     .panel_frontmost = x11_panel_frontmost,
     .panel_scope = x11_panel_scope,
     .run = x11_run,
@@ -713,7 +784,9 @@ static void x11_run(void)
             XNextEvent(dpy, &ev);
             dispatch_xevent(&ev);
         }
-        int ret = poll(fds, (nfds_t)nfds, -1);
+        int timeout = glide_step();
+        if (XPending(dpy)) continue; /* read during the step; poll cannot see it */
+        int ret = poll(fds, (nfds_t)nfds, timeout);
         if (ret < 0) {
             if (errno == EINTR) continue;
             LOG_ERR("poll: %s", strerror(errno));
@@ -730,6 +803,21 @@ static void x11_run(void)
             ipc_dispatch();
     }
 }
+
+#if defined(__OpenBSD__) && !defined(CURUK_WITH_GTK)
+/* From here on: read files, talk to X and IPC clients, remove our socket. wpath
+   stays because fontconfig tries to write its cache; unveil makes that fail
+   instead of killing us. The GTK build starts programs and is left alone. */
+static void
+sandbox(void)
+{
+    if (unveil("/", "r") == 0 && unveil(ipc_endpoint(), "rwc") == 0 && unveil(NULL, NULL) == 0 &&
+        pledge("stdio rpath wpath cpath unix", NULL) == 0)
+        return;
+    LOG_ERR("sandbox: %s", strerror(errno));
+    exit(1);
+}
+#endif
 
 void platform_init_x11(int argc, char **argv)
 {
@@ -778,6 +866,9 @@ void platform_init_x11(int argc, char **argv)
     xdg_shell_start();
     if (g_cfg.kb_open[0] && !open_keycode)
         curuk_notify("Curuk hotkey unavailable", "Another app holds it. Change it in Curuk Settings.");
+#if defined(__OpenBSD__) && !defined(CURUK_WITH_GTK)
+    sandbox();
+#endif
     x11_run();
     xdg_shell_stop();
     x11_hotkey_unregister_all();

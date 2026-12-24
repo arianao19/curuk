@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wayland smoke: grid keys, in-grid h/j/k/l scroll at the aimed point, and click.
+# Wayland smoke: grid keys, in-grid scroll at the aimed point, and click.
 set -eu
 runtime=$(mktemp -d)
 export XDG_RUNTIME_DIR="$runtime" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
@@ -47,8 +47,8 @@ wait_for grep -q 'ready (Linux/Wayland)' "$runtime/curuk.log"
 ./curuk panel
 wait_for grep -q 'grid opened' "$runtime/curuk.log"
 # One wtype session, so the single virtual keyboard stays connected:
-# q selects the top-left cell, Right nudges the aim, j scrolls down, Return clicks.
-wtype -s 150 q -k Right -s 850 j -s 850 -k Return &
+# q selects the top-left cell, Right moves the pointer, Page Down scrolls, Return clicks.
+wtype -s 150 q -s 850 -k Right -s 100 -k Page_Down -s 850 -k Return &
 wtype_pid=$!
 sleep 0.35
 if grep -q 'zwlr_virtual_pointer.*\.button(' "$runtime/curuk.log"; then echo 'button emitted before action' >&2; exit 1; fi
@@ -67,7 +67,7 @@ motion=$(grep 'zwlr_virtual_pointer.*motion_absolute' "$runtime/curuk.log" | tai
 if grep -Eq 'configure.*1280x720' "$runtime/compositor.log"; then
   printf '%s\n' "$motion" | awk '$1 > 0 && $2 == 0 { ok = 1 } END { exit !ok }' || { echo 'motion not at nudged coordinate' >&2; exit 1; }
 fi
-# ';' clicks and keeps the grid, '3j' scrolls three steps, '.' repeats and closes.
+# ';' clicks and keeps the grid, 3 Page Down scrolls three steps, '.' repeats and closes.
 presses() { grep -Ec 'zwlr_virtual_pointer.*\.button\([0-9]+, 272, 1\)' "$runtime/curuk.log" || true; }
 opens() { grep -c 'grid opened' "$runtime/curuk.log" || true; }
 grew() { test "$(presses)" -ge "$1"; }
@@ -77,7 +77,7 @@ clicks=$(presses)
 opened=$(opens)
 ./curuk panel
 sleep 0.4
-wtype -s 150 q -s 150 ';' -s 250 a -s 150 3 -s 50 j -s 150 ';' -s 250 -k Escape -s 150
+wtype -s 150 q -s 150 ';' -s 250 a -s 150 3 -s 50 -k Page_Down -s 150 ';' -s 250 -k Escape -s 150
 wait_for grew $((clicks + 2))
 test "$(presses)" -eq $((clicks + 2))
 test "$(opens)" -eq $((opened + 1))
@@ -87,6 +87,16 @@ sleep 0.4
 wtype -s 150 . -s 150
 wait_for grew $((clicks + 3))
 test "$(presses)" -eq $((clicks + 3))
+# A held key glides: one motion per frame, none after the release.
+motions() { grep -c 'zwlr_virtual_pointer.*motion_absolute' "$runtime/curuk.log" || true; }
+./curuk panel
+sleep 0.4
+before=$(motions)
+wtype -s 150 -P l -s 700 -p l -s 300 -k Escape -s 150 &
+wtype_pid=$!
+sleep 1; during=$(motions); wait "$wtype_pid"; wtype_pid=
+test $((during - before)) -gt 20 || { echo "glide sent $((during - before)) motions" >&2; exit 1; }
+test "$(motions)" -eq "$during" || { echo 'glide went on after the release' >&2; exit 1; }
 printf '%s\n' 'Verified Wayland grid, no pointer motion/axis/button before action, vertical scroll at aim, click, ; click-and-stay, counted scroll and . repeat'
 ./curuk quit
 wait "$pid"
