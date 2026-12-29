@@ -1,0 +1,72 @@
+"""Exercise the settings form through its normal terminal entry point."""
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+
+def resize(fd, rows, columns):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+
+def expect(fd, text):
+    output = b""
+    deadline = time.monotonic() + 5
+    while text not in output:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([fd], [], [], remaining)[0], (text, output)
+        output += os.read(fd, 65536)
+
+
+def exercise(config, save):
+    terminal, child = pty.openpty()
+    resize(child, 24, 80)
+    env = dict(os.environ, TERM="xterm", XDG_RUNTIME_DIR=str(config.parent))
+    process = subprocess.Popen(["./curuk", "-c", config, "settings", "--tui"],
+                               stdin=child, stdout=child, stderr=child, env=env)
+    try:
+        expect(terminal, b"Grid shortcut")
+        os.write(terminal, b"\t\r")
+        expect(terminal, b"Enter: done")
+        os.write(terminal, b"\x7f1")
+        expect(terminal, b"1")
+        resize(child, 4, 12)
+        process.send_signal(signal.SIGWINCH)
+        expect(terminal, b"Resize")
+        resize(child, 8, 32)
+        process.send_signal(signal.SIGWINCH)
+        expect(terminal, b"Scroll step")
+        os.write(terminal, b"7\r\t\t\t\r\rExample\r\x1b")
+        if save:
+            os.write(terminal, b"\t\r")
+        else:
+            os.write(terminal, b"\t\t\r")
+            expect(terminal, b"Discard changes?")
+            os.write(terminal, b"y")
+        expect(terminal, b"\x1b[?1049l")
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(child)
+        os.close(terminal)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    config = Path(directory) / "curuk.toml"
+    config.write_text("# keep this comment\n")
+    exercise(config, False)
+    assert config.read_text() == "# keep this comment\n"
+    exercise(config, True)
+    saved = config.read_text()
+    assert "# keep this comment" in saved and "scroll_step = 17" in saved, saved
+    assert 'excluded_apps = ["Example"]' in saved, saved
+    print("Settings TUI save, discard, and live resize passed.")
