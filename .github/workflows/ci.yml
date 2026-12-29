@@ -138,6 +138,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
+      - name: Test Windows installer
+        shell: powershell
+        run: .\tests\windows\install.ps1
       - name: Run the CLI and core tests
         shell: pwsh
         run: |
