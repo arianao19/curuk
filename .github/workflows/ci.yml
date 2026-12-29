@@ -74,6 +74,8 @@ jobs:
         run: make deps-check clean && make
       - name: Core tests
         run: make test
+      - name: Installer checks
+        run: sh tests/install.sh
       - name: Universal binary
         if: runner.arch == 'ARM64'
         run: |
