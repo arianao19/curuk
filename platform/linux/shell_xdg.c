@@ -13,6 +13,7 @@
 #include "config.h"
 #include "curuk.h"
 #include "curuk_icon.h"
+#include "hotkey.h"
 #include "ipc.h"
 #include "log.h"
 #include "shell.h"
@@ -209,24 +210,8 @@ platform_install(bool install, const char *config_path)
 bool
 xdg_hotkey_valid(const char *keys)
 {
-    static const char *const mods[] = { "ctrl", "control", "alt", "option", "shift", "super", "cmd", "win" };
-    const char *p = keys;
-    if (!p || !*p)
-        return false;
-    for (;;) {
-        const char *plus = strchr(p, '+');
-        size_t n = plus ? (size_t)(plus - p) : strlen(p);
-        if (!n || n >= KEY_MAX)
-            return false;
-        if (!plus)
-            return true; /* the key itself; the backend resolves the keysym */
-        bool known = false;
-        for (size_t i = 0; i < sizeof mods / sizeof *mods; i++)
-            known |= strlen(mods[i]) == n && strncasecmp(p, mods[i], n) == 0;
-        if (!known)
-            return false;
-        p = plus + 1;
-    }
+    Hotkey hk;
+    return hotkey_parse(keys, &hk); /* X11 resolves the key names we do not know */
 }
 
 #ifndef CURUK_WITH_GTK
@@ -869,7 +854,7 @@ on_activate(GtkApplication *app, gpointer ud)
     gtk_widget_set_halign(f->step, GTK_ALIGN_START);
     row_label(grid, "_Scroll step:", f->step, 2);
     gtk_grid_attach(GTK_GRID(grid), f->step, 1, 2, 1, 1);
-    hint(grid, "Lines per h/j/k/l press (1-64).", 1, 3);
+    hint(grid, "Lines per Shift+h/j/k/l (1-64).", 1, 3);
 
     f->apps = gtk_text_view_new();
     char text[CURUK_EXCLUDED_MAX * (CURUK_APP_MAX + 1)];

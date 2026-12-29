@@ -1,5 +1,5 @@
 #!/bin/sh
-# X11 smoke: grid keys, in-grid h/j/k/l scroll at the aimed point, and click.
+# X11 smoke: grid keys, in-grid Shift+h/j/k/l scroll at the aimed point, and click.
 set -eu
 runtime=$(mktemp -d)
 export XDG_RUNTIME_DIR="$runtime" CURUK_BACKEND=x11 CURUK_LOG=debug
@@ -52,9 +52,11 @@ xdotool key s
 sleep 0.2
 test "$(coords)" = 180,160
 if grep -q 'ButtonPress' "$runtime/mouse.log"; then echo 'button emitted before action' >&2; exit 1; fi
-# j scrolls down at the aim (Button5 = wheel down), no click.
-xdotool key j
+# Shift+j scrolls down at the aim (Button5 = wheel down), no click, and the
+# application must not see the Shift.
+xdotool keydown shift key j keyup shift
 wait_for grep -q 'button 5,' "$runtime/mouse.log"
+if grep 'button 5,' "$runtime/mouse.log" | grep -q 'state 0x1,'; then echo 'Shift leaked into scroll' >&2; exit 1; fi
 if grep -q 'button 1' "$runtime/mouse.log"; then echo 'click emitted by scroll' >&2; exit 1; fi
 # Return clicks the current aim (Button1) and closes the grid.
 xdotool key Return
@@ -143,7 +145,34 @@ xdotool key s
 no_pointer_before 'Tab drag drop'
 xdotool key Return
 wait_events drag 1 1
-printf 'Verified X11 grid, scroll Button5 at aim, Return click Button1 at %s, m Button3 press/release, y double Button1, Tab drag Button1 press/move/release, and keyboard focus returned after Escape\n' "$(coords)"
+# '.' repeats that drag from a fresh grid without a letter.
+open_grid
+start=$(snap)
+xdotool key period
+wait_events drag 1 1
+# ';' clicks and keeps the grid: two clicks, one open, then a counted scroll.
+open_grid
+start=$(snap)
+xdotool key s semicolon s semicolon
+wait_events stay 1 2
+start=$(snap)
+xdotool key s 3 Next Escape
+wait_events count 5 9
+# A held hotkey opens once, and held again closes once without reopening.
+sleep 0.2
+opened=$((opened + 1))
+hold() { xdotool keydown alt keydown semicolon; sleep 1.2; xdotool keyup semicolon keyup alt; sleep 0.2; }
+hold
+test "$(grep -c 'grid opened' "$runtime/curuk.log")" -eq "$opened"
+start=$(snap)
+xdotool key s semicolon
+wait_events held 1 1
+hold
+test "$(grep -c 'grid opened' "$runtime/curuk.log")" -eq "$opened"
+keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log" || true)
+xdotool key a
+wait_for key_after
+printf 'Verified X11 grid, scroll Button5 at aim, Return click Button1 at %s, m Button3 press/release, y double Button1, Tab drag Button1 press/move/release, . repeat, ; click-and-stay, counted scroll, held hotkey, and keyboard focus returned after Escape\n' "$(coords)"
 ./curuk quit
 wait "$pid"
 pid=

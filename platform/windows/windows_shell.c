@@ -511,7 +511,7 @@ static const Ctl CTLS[] = {
     { 144, 70, 56, 23, L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_NUMBER, ID_STEP, false },
     { 0, 0, 0, 0, UPDOWN_CLASSW, L"", UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
       ID_SPIN, false },
-    { 210, 74, 234, 18, L"STATIC", L"Lines per h/j/k/l press (1-64).", 0, ID_LABEL0 + 3, true },
+    { 210, 74, 234, 18, L"STATIC", L"Lines per Shift+h/j/k/l (1-64).", 0, ID_LABEL0 + 3, true },
     { 12, 107, 124, 20, L"STATIC", L"E&xcluded apps:", SS_RIGHT, ID_LABEL0 + 4, false },
     { 144, 104, 300, 84, L"EDIT", L"",
       WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, ID_APPS, false },

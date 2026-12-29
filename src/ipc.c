@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,6 @@
 
 static char s_path[sizeof ((struct sockaddr_un){0}).sun_path];
 static int  s_server_fd = -1;
-static int  s_client_fd = -1;  /* currently accepted client */
 
 static bool
 fd_set_flags(int fd, bool cloexec, bool nonblock)
@@ -134,14 +134,9 @@ ipc_peer_alive(void)
 
 /* ── server ───────────────────────────────────────────────────────────────── */
 
-bool
-ipc_server_start(void)
+static bool
+server_start_locked(const char *path)
 {
-    const char *path = ipc_endpoint();
-    if (!path || !path[0]) {
-        LOG_ERR("invalid IPC socket path");
-        return false;
-    }
     /* Only a socket nobody answers on is stale; never steal a live one. */
     if (s_server_fd >= 0 || ipc_peer_alive()) {
         LOG_ERR("another curuk daemon is listening on %s", path);
@@ -201,7 +196,7 @@ ipc_server_start(void)
         return false;
     }
 
-    if (listen(s_server_fd, 4) < 0) {
+    if (listen(s_server_fd, SOMAXCONN) < 0) {
         LOG_ERR("listen: %s", strerror(errno));
         close(s_server_fd);
         s_server_fd = -1;
@@ -212,12 +207,40 @@ ipc_server_start(void)
     return true;
 }
 
+/* The liveness check and the bind are separate steps; the lock keeps two
+   daemons started together from both passing the check. The lock file stays:
+   removing it would let a third daemon lock a different file. */
+bool
+ipc_server_start(void)
+{
+    const char *path = ipc_endpoint();
+    if (!path || !path[0]) {
+        LOG_ERR("invalid IPC socket path");
+        return false;
+    }
+    char lock[sizeof s_path + 5];
+    snprintf(lock, sizeof lock, "%s.lock", path);
+    int fd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    struct flock whole = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    bool ok = fd >= 0 && fcntl(fd, F_SETLKW, &whole) == 0;
+    if (!ok)
+        LOG_ERR("lock %s: %s", lock, strerror(errno));
+    else
+        ok = server_start_locked(path);
+    if (fd >= 0)
+        close(fd);
+    return ok;
+}
+
 void
 ipc_server_stop(void)
 {
-    if (s_client_fd >= 0) { close(s_client_fd); s_client_fd = -1; }
-    if (s_server_fd >= 0) { close(s_server_fd); s_server_fd = -1; }
+    /* Not started: whatever is at the path belongs to someone else. */
+    if (s_server_fd < 0)
+        return;
     unlink(ipc_endpoint());
+    close(s_server_fd);
+    s_server_fd = -1;
 }
 
 int
@@ -229,62 +252,43 @@ ipc_server_fd(void)
 void
 ipc_dispatch(void)
 {
-    /* Accept new connection if needed */
-    if (s_client_fd < 0) {
-        s_client_fd = accept(s_server_fd, NULL, NULL);
-        if (s_client_fd < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                LOG_WARN("accept: %s", strerror(errno));
-            return;
-        }
-        if (!fd_set_flags(s_client_fd, true, false)) {
-            LOG_WARN("fcntl(client): %s", strerror(errno));
-            close(s_client_fd);
-            s_client_fd = -1;
-            return;
-        }
-    }
-
-    /* Read one line — sized to match client send limit (4096 + newline + NUL) */
-    static char buf[4098];
-    static int  buf_len = 0;
-
-    ssize_t n = read(s_client_fd, buf + buf_len,
-                     sizeof(buf) - (size_t)buf_len - 1);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return;
-        close(s_client_fd);
-        s_client_fd = -1;
-        buf_len = 0;
+    int fd = accept(s_server_fd, NULL, NULL);
+    if (fd < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            LOG_WARN("accept: %s", strerror(errno));
         return;
     }
-    if (n == 0) {
-        close(s_client_fd);
-        s_client_fd = -1;
-        buf_len = 0;
-        return;
-    }
-    buf_len += (int)n;
-    buf[buf_len] = '\0';
+    /* The command often arrives just after the connection, and event loops only
+       watch the listening socket, so read it here and now. 20 waits of 10 ms
+       bound the whole client, silent or slow, without a clock (macOS 10.6 has
+       no monotonic one in POSIX form). */
+    char buf[4098]; /* the client's limit: 4096 + newline, and a NUL */
+    size_t len = 0;
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    if (!fd_set_flags(fd, true, true))
+        LOG_WARN("fcntl(client): %s", strerror(errno));
+    else
+        for (int i = 0; i < 20 && len < sizeof buf - 1; i++) {
+            int r = poll(&ready, 1, 10);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+            ssize_t n = read(fd, buf + len, sizeof buf - 1 - len);
+            if (n <= 0)
+                break;
+            len += (size_t)n;
+        }
+    close(fd);
+    buf[len] = '\0';
 
-    /* Process all complete lines */
     char *start = buf;
-    char *nl;
-    while ((nl = memchr(start, '\n', (size_t)(buf + buf_len - start)))) {
+    for (char *nl; (nl = strchr(start, '\n')); start = nl + 1) {
         *nl = '\0';
-        /* strip \r if present */
         if (nl > start && nl[-1] == '\r')
             nl[-1] = '\0';
         ipc_dispatch_command(start);
-        start = nl + 1;
     }
-
-    /* Shift remaining partial line to front */
-    int remaining = (int)(buf + buf_len - start);
-    if (remaining > 0 && start != buf)
-        memmove(buf, start, (size_t)remaining);
-    buf_len = remaining;
 }
 
 /* ── client ───────────────────────────────────────────────────────────────── */

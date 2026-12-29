@@ -2,9 +2,13 @@
  * platform/linux/x11/x11.c - Linux/BSD X11 backend
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __OpenBSD__
+#define _BSD_SOURCE /* pledge, unveil */
+#endif
 
 #include "curuk.h"
 #include "config.h"
+#include "hotkey.h"
 #include "ipc.h"
 #include "log.h"
 #include "panel.h"
@@ -16,6 +20,10 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/XKBlib.h>
+#include <locale.h>
+#include "../label_font.h"
+#include "../xkb_names.h"
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xinerama.h>
 #include <X11/extensions/shape.h>
@@ -30,6 +38,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <strings.h>
+#include <time.h>
 
 static Display *dpy;
 static int screen;
@@ -45,6 +54,10 @@ static unsigned open_modmask;
 static void (*open_cb)(void *);
 static void *open_ud;
 static int grab_failed;
+/* A held open chord auto-repeats; only a fresh press may toggle. Closing waits
+   for the release, the last event the keyboard grab still delivers. */
+static bool open_held, close_on_release;
+static KeyCode dismiss_code; /* Esc still down: keep its repeats out of the app */
 
 static void x11_mouse_position(Point *p);
 static void x11_screen_bounds(Point at, Rect *r);
@@ -158,9 +171,13 @@ static void overlay_create(void)
 /* Last display rect from the core; Expose redraws reuse it. */
 static Rect panel_screen;
 
-static void overlay_draw(void)
+static Rect painted; /* panel_extent() of the last draw */
+
+static void overlay_draw(bool full)
 {
     if (!overlay || !cr) return;
+    Rect now = panel_extent(), r = full ? panel_screen : rect_union(painted, now);
+    painted = now;
     if (!composited) {
         mark_count = 0;
         panel_draw(panel_screen);
@@ -168,12 +185,23 @@ static void overlay_draw(void)
         mark_count = -1;
     }
     cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    if (full) {
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+    }
+    double x0 = floor(r.x), y0 = floor(r.y);
+    cairo_rectangle(cr, x0, y0, ceil(r.x + r.w) - x0, ceil(r.y + r.h) - y0);
+    cairo_clip(cr);
+    cairo_push_group(cr); /* the window never shows a half-drawn frame */
+    set_argb(cr, (uint32_t)PANEL_SCRIM_ALPHA << 24);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    panel_draw(panel_screen);
+    cairo_pop_group_to_source(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint(cr);
     cairo_restore(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    x11_fill(panel_screen, (uint32_t)PANEL_SCRIM_ALPHA << 24);
-    panel_draw(panel_screen);
     cairo_surface_flush(surface);
     XFlush(dpy);
 }
@@ -181,16 +209,26 @@ static void overlay_draw(void)
 static void x11_panel_acquire(void)
 {
     if (grabbed) return;
-    int ret = XGrabKeyboard(dpy, root, False, GrabModeAsync, GrabModeAsync, CurrentTime);
-    if (ret == GrabSuccess)
-        grabbed = true;
-    else
-        LOG_WARN("XGrabKeyboard failed: %d", ret);
+    /* A window manager shortcut that runs `curuk panel` holds the keyboard until
+       its keys are up, so wait for that. */
+    int ret = GrabFrozen;
+    for (int tries = 0; tries < 100; tries++) {
+        ret = XGrabKeyboard(dpy, root, False, GrabModeAsync, GrabModeAsync, CurrentTime);
+        if (ret == GrabSuccess) {
+            grabbed = true;
+            return;
+        }
+        poll(NULL, 0, 10);
+    }
+    /* Without the grab the grid could not be typed into or dismissed. */
+    LOG_WARN("XGrabKeyboard failed: %d", ret);
+    curuk_notify("Curuk cannot open the grid", "Another program is holding the keyboard.");
+    panel_close();
 }
 
 static void x11_panel_release(void)
 {
-    if (!grabbed) return;
+    if (!grabbed || dismiss_code) return;
     XUngrabKeyboard(dpy, CurrentTime);
     grabbed = false;
 }
@@ -206,7 +244,7 @@ static void x11_panel_show(Rect bounds)
         XShapeCombineMask(dpy, overlay, ShapeBounding, 0, 0, None, ShapeSet);
     XMapRaised(dpy, overlay);
     XRaiseWindow(dpy, overlay);
-    overlay_draw();
+    overlay_draw(true);
     XFlush(dpy);
 }
 
@@ -219,7 +257,37 @@ static void x11_panel_hide(void)
 static void x11_panel_draw(Rect rect)
 {
     panel_screen = rect;
-    overlay_draw();
+    overlay_draw(false);
+}
+
+#define FRAME_MS 8
+static bool animating;
+static double frame_at; /* ms */
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static void x11_panel_animate(bool on)
+{
+    animating = on;
+    frame_at = now_ms();
+}
+
+/* Move one frame when it is due; returns the poll timeout until the next. */
+static int glide_step(void)
+{
+    double now = now_ms(), dt = now - frame_at;
+    if (animating && dt >= FRAME_MS) {
+        frame_at = now;
+        panel_tick(dt / 1000);
+        XSync(dpy, False); /* a slow server must not queue frames past the release */
+        dt = 0;
+    }
+    return animating ? (int)ceil(FRAME_MS - dt) : -1;
 }
 
 static bool x11_panel_frontmost(void)
@@ -326,8 +394,24 @@ static bool x11_mouse_drag(double x0, double y0, double x1, double y1)
     return ok;
 }
 
+/* Applications scroll sideways when Shift is held, so lift it for the wheel. */
+static void
+fake_shift(const KeyCode code[2], const bool down[2], Bool press)
+{
+    for (int i = 0; i < 2; i++)
+        if (down[i])
+            XTestFakeKeyEvent(dpy, code[i], press, 0);
+}
+
 static void x11_mouse_scroll(double dx, double dy)
 {
+    char keys[32];
+    XQueryKeymap(dpy, keys);
+    const KeyCode shift[2] = { XKeysymToKeycode(dpy, XK_Shift_L), XKeysymToKeycode(dpy, XK_Shift_R) };
+    bool down[2];
+    for (int i = 0; i < 2; i++)
+        down[i] = shift[i] && (keys[shift[i] / 8] >> (shift[i] % 8) & 1);
+    fake_shift(shift, down, False);
     int ny = (int)dy, nx = (int)dx;
     for (int i = 0; i < ny; i++) {
         XTestFakeButtonEvent(dpy, Button5, True, 0);
@@ -345,6 +429,7 @@ static void x11_mouse_scroll(double dx, double dy)
         XTestFakeButtonEvent(dpy, 6u, True, 0);
         XTestFakeButtonEvent(dpy, 6u, False, 0);
     }
+    fake_shift(shift, down, True);
     XFlush(dpy);
 }
 
@@ -357,53 +442,70 @@ x11_error_grab(Display *d, XErrorEvent *ev)
     return 0;
 }
 
+static char us_of_code[256]; /* US character at each keycode's position, or 0 */
+
+static void load_key_positions(void)
+{
+    memset(us_of_code, 0, sizeof us_of_code);
+    XkbDescPtr desc = XkbGetMap(dpy, 0, XkbUseCoreKbd);
+    if (!desc) return;
+    if (XkbGetNames(dpy, XkbKeyNamesMask, desc) == Success && desc->names && desc->names->keys)
+        for (int code = desc->min_key_code; code <= desc->max_key_code; code++)
+            us_of_code[code] = (char)xkb_name_to_us(desc->names->keys[code].name);
+    XkbFreeKeyboard(desc, XkbAllComponentsMask, True);
+}
+
+static KeyCode code_of_us(char us)
+{
+    for (int code = 1; code < 256; code++)
+        if (us && us_of_code[code] == us) return (KeyCode)code;
+    return 0;
+}
+
+static int label_group; /* active layout, read once per open in x11_panel_scope() */
+
+static bool x11_key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    KeyCode code = code_of_us(us);
+    if (!code) return false;
+    KeySym ks = XkbKeycodeToKeysym(dpy, code, label_group, 0);
+    int extra = 0;
+    int n = XkbTranslateKeySym(dpy, &ks, 0, out, CURUK_LABEL_MAX - 1, &extra);
+    if (n <= 0 || extra || (unsigned char)out[0] <= ' ') return false;
+    out[n] = '\0';
+    return label_font_has(out);
+}
+
 static bool
 parse_open_key(const char *keys, unsigned *mods_out, KeyCode *code_out)
 {
-    unsigned mods = 0;
-    const char *last_plus = strrchr(keys, '+');
-    const char *key_part = last_plus ? last_plus + 1 : keys;
-    const char *p = keys;
-    while (p < key_part) {
-        const char *end = strchr(p, '+');
-        if (!end || end >= key_part)
-            break;
-        size_t tlen = (size_t)(end - p);
-        char tok[KEY_MAX];
-        if (tlen >= sizeof tok) tlen = sizeof tok - 1;
-        memcpy(tok, p, tlen);
-        tok[tlen] = '\0';
-        if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0) mods |= ControlMask;
-        else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0) mods |= Mod1Mask;
-        else if (strcasecmp(tok, "shift") == 0) mods |= ShiftMask;
-        else if (strcasecmp(tok, "super") == 0 || strcasecmp(tok, "cmd") == 0 ||
-                 strcasecmp(tok, "win") == 0) mods |= Mod4Mask;
-        p = end + 1;
+    Hotkey hk;
+    if (!hotkey_parse(keys, &hk)) return false;
+    KeySym ks = (KeySym)hk.key; /* printable ASCII equals its keysym */
+    if (hk.key >= HOTKEY_F1) ks = XK_F1 + (KeySym)(hk.key - HOTKEY_F1);
+    else switch (hk.key) {
+    case 0: ks = XStringToKeysym(hk.name); break;
+    case '\r': ks = XK_Return; break;
+    case '\t': ks = XK_Tab; break;
+    case 27: ks = XK_Escape; break;
+    case 127: ks = XK_BackSpace; break;
+    case 0x81: ks = XK_Up; break;
+    case 0x82: ks = XK_Down; break;
+    case 0x83: ks = XK_Left; break;
+    case 0x84: ks = XK_Right; break;
+    case KEY_PAGE_UP: ks = XK_Prior; break;
+    case KEY_PAGE_DOWN: ks = XK_Next; break;
+    default: break;
     }
-    KeySym ks;
-    if (strcasecmp(key_part, "return") == 0 || strcasecmp(key_part, "enter") == 0) ks = XK_Return;
-    else if (strcasecmp(key_part, "escape") == 0) ks = XK_Escape;
-    else if (strcasecmp(key_part, "space") == 0) ks = XK_space;
-    else if (strcasecmp(key_part, "tab") == 0) ks = XK_Tab;
-    else if (strcasecmp(key_part, "backspace") == 0 || strcasecmp(key_part, "delete") == 0) ks = XK_BackSpace;
-    else if (strcasecmp(key_part, "up") == 0) ks = XK_Up;
-    else if (strcasecmp(key_part, "down") == 0) ks = XK_Down;
-    else if (strcasecmp(key_part, "left") == 0) ks = XK_Left;
-    else if (strcasecmp(key_part, "right") == 0) ks = XK_Right;
-    else ks = XStringToKeysym(key_part);
-    /* Punctuation keysyms are named ("semicolon") but equal their ASCII code. */
-    if (ks == NoSymbol && key_part[0] > 0x20 && key_part[0] < 0x7f && !key_part[1])
-        ks = (KeySym)key_part[0];
-    if (ks == NoSymbol) {
-        char lower[2] = { (char)(key_part[0] | 0x20), '\0' };
-        ks = XStringToKeysym(lower);
-    }
-    if (ks == NoSymbol)
-        return false;
+    if (ks == NoSymbol) return false;
     KeyCode kc = XKeysymToKeycode(dpy, ks);
+    /* A character the layout lacks, or only prints shifted: its US position. */
+    KeyCode position = hk.key > ' ' && hk.key < 127 ? code_of_us((char)hk.key) : 0;
+    if (position && (!kc || XkbKeycodeToKeysym(dpy, kc, 0, 0) != ks)) kc = position;
     if (!kc)
         return false;
-    *mods_out = mods;
+    *mods_out = (hk.mods & HOTKEY_CTRL ? ControlMask : 0) | (hk.mods & HOTKEY_ALT ? Mod1Mask : 0) |
+        (hk.mods & HOTKEY_SHIFT ? ShiftMask : 0) | (hk.mods & HOTKEY_SUPER ? Mod4Mask : 0);
     *code_out = kc;
     return true;
 }
@@ -462,6 +564,9 @@ static bool x11_panel_scope(CurukScope *scope)
 {
     if (!scope) return false;
     memset(scope, 0, sizeof *scope);
+    XkbStateRec state = {0};
+    XkbGetState(dpy, XkbUseCoreKbd, &state);
+    label_group = state.group;
     Atom active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", True);
     Window window = None;
     if (active != None) {
@@ -533,7 +638,7 @@ static bool x11_panel_scope(CurukScope *scope)
 
 static void x11_quit(void) { running = false; }
 
-static int xkey_to_panel(KeySym ks, unsigned int state)
+static int xkey_to_panel(KeySym ks, unsigned int state, unsigned int code)
 {
     switch (ks) {
     case XK_Escape: return 27;
@@ -544,15 +649,19 @@ static int xkey_to_panel(KeySym ks, unsigned int state)
     case XK_Down: return 0x82;
     case XK_Left: return 0x83;
     case XK_Right: return 0x84;
+    case XK_Prior: return KEY_PAGE_UP;
+    case XK_Next: return KEY_PAGE_DOWN;
     case XK_space: case XK_KP_Space: return ' ';
     default: break;
     }
+    if (code < 256 && us_of_code[code]) return us_of_code[code];
+    /* No known position (virtual keyboards): go by the character. */
     if (ks >= XK_a && ks <= XK_z) {
         bool shift = (state & ShiftMask) != 0;
         return shift ? (int)(ks - XK_a + 'A') : (int)(ks - XK_a + 'a');
     }
     if (ks >= XK_A && ks <= XK_Z) return (int)(ks - XK_A + 'A');
-    if (ks >= XK_0 && ks <= XK_9) return (int)(ks - XK_0 + '0');
+    if (ks > XK_space && ks <= XK_asciitilde) return (int)ks; /* keysym == ASCII */
     if (ks >= XK_KP_0 && ks <= XK_KP_9) return (int)(ks - XK_KP_0 + '0');
     return 0;
 }
@@ -563,19 +672,58 @@ static void dispatch_xevent(XEvent *ev)
     case KeyPress: {
         if (open_cb && ev->xkey.keycode == open_keycode &&
             (ev->xkey.state & ~(LockMask | Mod2Mask)) == open_modmask) {
+            if (g_mode == MODE_PANEL) {
+                if (!open_held) close_on_release = true;
+                break;
+            }
+            open_held = true;
+            close_on_release = false;
             open_cb(open_ud);
             break;
         }
-        if (g_mode != MODE_PANEL) break;
+        if (g_mode != MODE_PANEL) {
+            KeyCode code = (KeyCode)ev->xkey.keycode;
+            if (!dismiss_code || code == dismiss_code) break;
+            /* Next key typed before Esc came up: it belongs to the app. */
+            dismiss_code = 0;
+            x11_panel_release();
+            if (!IsModifierKey(XLookupKeysym(&ev->xkey, 0))) {
+                XTestFakeKeyEvent(dpy, code, False, 0); /* a key still down cannot be pressed */
+                XTestFakeKeyEvent(dpy, code, True, 0);
+                XTestFakeKeyEvent(dpy, code, False, 0);
+            }
+            XFlush(dpy);
+            break;
+        }
         KeySym ks;
         char text[8];
         XLookupString(&ev->xkey, text, sizeof text, &ks, NULL);
-        int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask));
-        if (key) panel_key(key);
+        int key = xkey_to_panel(ks, ev->xkey.state & (ShiftMask | LockMask), ev->xkey.keycode);
+        dismiss_code = key == 27 ? (KeyCode)ev->xkey.keycode : 0;
+        if (key) panel_key(key | (ev->xkey.state & ShiftMask ? KEY_SHIFT : 0));
         break;
     }
+    case MappingNotify:
+        XRefreshKeyboardMapping(&ev->xmapping);
+        load_key_positions();
+        break;
+    case KeyRelease:
+        if (animating)
+            panel_key_up(xkey_to_panel(XLookupKeysym(&ev->xkey, 0), 0, ev->xkey.keycode));
+        if (dismiss_code && ev->xkey.keycode == dismiss_code) {
+            dismiss_code = 0;
+            if (g_mode != MODE_PANEL) {
+                x11_panel_release();
+                XFlush(dpy);
+            }
+        }
+        if (ev->xkey.keycode != open_keycode) break;
+        open_held = false;
+        if (close_on_release && g_mode == MODE_PANEL && open_cb) open_cb(open_ud);
+        close_on_release = false;
+        break;
     case Expose:
-        if (ev->xexpose.count == 0) overlay_draw();
+        if (ev->xexpose.count == 0) overlay_draw(true);
         break;
     default: break;
     }
@@ -598,13 +746,13 @@ static struct platform_ops x11_ops = {
     .mouse_dclick = x11_mouse_dclick,
     .mouse_scroll = x11_mouse_scroll,
     .mouse_drag = x11_mouse_drag,
-    .hotkey_register = x11_hotkey_register,
-    .hotkey_unregister_all = x11_hotkey_unregister_all,
     .panel_acquire = x11_panel_acquire,
     .panel_release = x11_panel_release,
     .panel_show = x11_panel_show,
+    .key_label = x11_key_label,
     .panel_hide = x11_panel_hide,
     .panel_draw = x11_panel_draw,
+    .panel_animate = x11_panel_animate,
     .panel_frontmost = x11_panel_frontmost,
     .panel_scope = x11_panel_scope,
     .run = x11_run,
@@ -636,7 +784,9 @@ static void x11_run(void)
             XNextEvent(dpy, &ev);
             dispatch_xevent(&ev);
         }
-        int ret = poll(fds, (nfds_t)nfds, -1);
+        int timeout = glide_step();
+        if (XPending(dpy)) continue; /* read during the step; poll cannot see it */
+        int ret = poll(fds, (nfds_t)nfds, timeout);
         if (ret < 0) {
             if (errno == EINTR) continue;
             LOG_ERR("poll: %s", strerror(errno));
@@ -654,6 +804,21 @@ static void x11_run(void)
     }
 }
 
+#if defined(__OpenBSD__) && !defined(CURUK_WITH_GTK)
+/* From here on: read files, talk to X and IPC clients, remove our socket. wpath
+   stays because fontconfig tries to write its cache; unveil makes that fail
+   instead of killing us. The GTK build starts programs and is left alone. */
+static void
+sandbox(void)
+{
+    if (unveil("/", "r") == 0 && unveil(ipc_endpoint(), "rwc") == 0 && unveil(NULL, NULL) == 0 &&
+        pledge("stdio rpath wpath cpath unix", NULL) == 0)
+        return;
+    LOG_ERR("sandbox: %s", strerror(errno));
+    exit(1);
+}
+#endif
+
 void platform_init_x11(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -664,6 +829,9 @@ void platform_init_x11(int argc, char **argv)
         exit(1);
     }
     XSetErrorHandler(x_error_default);
+    setlocale(LC_CTYPE, ""); /* key labels come out in the locale's encoding */
+    load_key_positions();
+    XkbSetDetectableAutoRepeat(dpy, True, NULL); /* repeats send no KeyRelease */
     screen = DefaultScreen(dpy);
     root = RootWindow(dpy, screen);
     int ev, err, maj, min;
@@ -698,6 +866,9 @@ void platform_init_x11(int argc, char **argv)
     xdg_shell_start();
     if (g_cfg.kb_open[0] && !open_keycode)
         curuk_notify("Curuk hotkey unavailable", "Another app holds it. Change it in Curuk Settings.");
+#if defined(__OpenBSD__) && !defined(CURUK_WITH_GTK)
+    sandbox();
+#endif
     x11_run();
     xdg_shell_stop();
     x11_hotkey_unregister_all();

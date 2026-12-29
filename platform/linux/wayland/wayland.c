@@ -9,7 +9,10 @@
 #include "../platform.h"
 #include "../shell_xdg.h"
 #include "wayland_internal.h"
+#include "../label_font.h"
+#include "../xkb_names.h"
 
+#include <errno.h>
 #include <cairo/cairo.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -49,6 +52,9 @@ Portal *g_portal;
 static cairo_t *draw_cr;
 static Output *pointer_output;
 static bool panel_active;
+static bool reshow;        /* portal click-and-stay: overlay returns after the click */
+static uint32_t reshow_at;
+#define RESHOW_SETTLE_MS 60 /* the clicked window takes focus first */
 /* Registry truth for diagnostics: set from actual wl_registry.global events.
    g_* may also be bound by an earlier attempt in CURUK_BACKEND=wayland mode,
    so presence is judged from these flags only. */
@@ -369,6 +375,7 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int f
     if (map == MAP_FAILED) return;
     if (g_xkb_keymap) xkb_keymap_unref(g_xkb_keymap);
     if (g_xkb_state) xkb_state_unref(g_xkb_state);
+    g_xkb_state = NULL;
     g_xkb_keymap = xkb_keymap_new_from_string(g_xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, 0);
     munmap(map, size);
     if (g_xkb_keymap)
@@ -378,31 +385,55 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int f
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys)
 {
     (void)d; (void)k; (void)s; (void)keys;
-    if (panel_active && g_overlay.surface && sf == g_overlay.surface)
+    /* May arrive while the overlay is still being created, before panel_active. */
+    if (g_overlay.surface && sf == g_overlay.surface)
         g_overlay.keyboard_focus = true;
 }
+/* A click through the overlay takes keyboard focus away and gives it straight
+   back; by the time the compositor answers a sync, it has settled. */
+static void focus_settled(void *surface, struct wl_callback *cb, uint32_t serial)
+{
+    (void)serial;
+    wl_callback_destroy(cb);
+    if (panel_active && !reshow && surface == g_overlay.surface && !g_overlay.keyboard_focus)
+        panel_close();
+}
+static const struct wl_callback_listener focus_listener = { .done = focus_settled };
+
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
 {
     (void)d; (void)k; (void)s;
-    if (panel_active && g_overlay.surface && sf == g_overlay.surface) {
+    if (g_overlay.surface && sf == g_overlay.surface) {
         g_overlay.keyboard_focus = false;
+        panel_key_up(0);
         /* Layer-shell surfaces are keyboard-interactive and lose focus by
            user action; xdg portal overlays are gated by the portal session,
            so focus loss closes them only once the session is gone. */
-        if (g_overlay.role == WL_OVERLAY_LAYER || (g_portal && portal_revoked(g_portal)))
+        if (g_overlay.role == WL_OVERLAY_LAYER) {
+            struct wl_callback *cb = wl_display_sync(g_display);
+            if (cb) wl_callback_add_listener(cb, &focus_listener, sf);
+        } else if (panel_active && g_portal && portal_revoked(g_portal)) {
             panel_close();
+        }
     }
 }
 static void kb_modifiers(void *d, struct wl_keyboard *k, uint32_t serial,
     uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group)
 {
     (void)d; (void)k; (void)serial;
-    if (g_xkb_state) xkb_state_update_mask(g_xkb_state, depressed, latched, locked, 0, 0, group);
+    if (!g_xkb_state) return;
+    xkb_layout_index_t before = xkb_state_serialize_layout(g_xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    xkb_state_update_mask(g_xkb_state, depressed, latched, locked, 0, 0, group);
+    /* The active layout is only known once the grid has the keyboard. */
+    if (panel_active && before != xkb_state_serialize_layout(g_xkb_state, XKB_STATE_LAYOUT_EFFECTIVE)) {
+        panel_load_labels();
+        overlay_redraw_internal();
+    }
 }
 static void kb_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
 { (void)d; (void)k; (void)rate; (void)delay; }
 
-static int xkb_to_panel(xkb_keysym_t sym)
+static int xkb_to_panel(xkb_keysym_t sym, xkb_keycode_t code)
 {
     switch (sym) {
     case XKB_KEY_Escape: return 27;
@@ -413,37 +444,49 @@ static int xkb_to_panel(xkb_keysym_t sym)
     case XKB_KEY_Down: return 0x82;
     case XKB_KEY_Left: return 0x83;
     case XKB_KEY_Right: return 0x84;
+    case XKB_KEY_Page_Up: return KEY_PAGE_UP;
+    case XKB_KEY_Page_Down: return KEY_PAGE_DOWN;
     case XKB_KEY_space: return ' ';
     default: break;
     }
-    if (sym >= 'a' && sym <= 'z') return (int)sym;
-    if (sym >= 'A' && sym <= 'Z') return (int)sym;
-    if (sym >= '0' && sym <= '9') return (int)sym;
+    int us = xkb_name_to_us(xkb_keymap_key_get_name(g_xkb_keymap, code));
+    if (us) return us;
+    /* No known position (virtual keyboards): go by the character. */
     if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) return '0' + (int)(sym - XKB_KEY_KP_0);
-    if (sym == XKB_KEY_comma) return ',';
-    if (sym == XKB_KEY_period) return '.';
-    if (sym == XKB_KEY_semicolon) return ';';
-    if (sym == XKB_KEY_apostrophe) return '\'';
-    if (sym == XKB_KEY_backslash) return '\\';
-    if (sym == XKB_KEY_bracketleft) return '[';
-    if (sym == XKB_KEY_bracketright) return ']';
-    if (sym == XKB_KEY_minus) return '-';
-    if (sym == XKB_KEY_equal) return '=';
-    if (sym == XKB_KEY_grave) return '`';
-    if (sym == XKB_KEY_plus) return '+';
-    if (sym == XKB_KEY_underscore) return '_';
     if (sym >= 0x20 && sym <= 0x7e) return (int)sym;
     return 0;
+}
+
+static bool wl_key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    if (!g_xkb_keymap || !g_xkb_state) return false;
+    xkb_keycode_t max = xkb_keymap_max_keycode(g_xkb_keymap);
+    for (xkb_keycode_t code = xkb_keymap_min_keycode(g_xkb_keymap); code <= max; code++) {
+        if (xkb_name_to_us(xkb_keymap_key_get_name(g_xkb_keymap, code)) != us) continue;
+        const xkb_keysym_t *syms;
+        xkb_layout_index_t layout = xkb_state_key_get_layout(g_xkb_state, code);
+        return xkb_keymap_key_get_syms_by_level(g_xkb_keymap, code, layout, 0, &syms) == 1 &&
+            xkb_keysym_to_utf8(syms[0], out, CURUK_LABEL_MAX) > 1 && (unsigned char)out[0] > ' ' &&
+            label_font_has(out);
+    }
+    return false;
 }
 
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     uint32_t time, uint32_t key, uint32_t state)
 {
     (void)data; (void)kb; (void)serial; (void)time;
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_state || !panel_active)
+    if (!g_xkb_state || !panel_active)
+        return;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        int up = xkb_to_panel(xkb_state_key_get_one_sym(g_xkb_state, key + 8), key + 8);
+        if (up) panel_key_up(up);
+        return;
+    }
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
         return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_state, key + 8);
-    int translated = xkb_to_panel(sym);
+    int translated = xkb_to_panel(sym, key + 8);
     if (!translated) {
         char buf[8];
         int n = xkb_state_key_get_utf8(g_xkb_state, key + 8, buf, sizeof buf);
@@ -451,7 +494,8 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
             translated = (unsigned char)buf[0];
     }
     if (translated)
-        panel_key(translated);
+        panel_key(translated | (xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT,
+            XKB_STATE_MODS_EFFECTIVE) > 0 ? KEY_SHIFT : 0));
 }
 
 static const struct wl_keyboard_listener kb_listener = {
@@ -997,6 +1041,11 @@ static void wl_mouse_scroll(double dx, double dy)
    acquire only prepares the surface; the single frame comes from panel_draw(). */
 static void wl_panel_acquire(void)
 {
+    if (panel_active && portal_input_ready()) {
+        reshow = true; /* wl_run finishes it once the queued click is out */
+        reshow_at = now_ms() + RESHOW_SETTLE_MS;
+        return;
+    }
     Output *o = pick_output();
     if (!o) return;
     /* wlroots fast path (layer-shell + virtual pointer) is unchanged and never
@@ -1049,8 +1098,30 @@ static void wl_panel_acquire(void)
 /* Single teardown hook: panel_open() closes via panel_release() only. */
 static void wl_panel_release(void)
 {
-    panel_active = false;
+    panel_active = reshow = false;
     overlay_destroy();
+}
+
+#define FRAME_MS 8
+static bool animating;
+static uint32_t frame_at;
+
+static void wl_panel_animate(bool on)
+{
+    animating = on;
+    frame_at = now_ms();
+}
+
+/* Move one frame when it is due; returns the poll timeout until the next. */
+static int glide_step(void)
+{
+    uint32_t now = now_ms(), dt = now - frame_at;
+    if (animating && dt >= FRAME_MS) {
+        frame_at = now;
+        panel_tick(dt / 1000.0);
+        dt = 0;
+    }
+    return animating ? (int)(FRAME_MS - dt) : -1;
 }
 
 static void wl_panel_draw(Rect rect) { (void)rect; if (panel_active) overlay_redraw_internal(); }
@@ -1065,17 +1136,6 @@ static bool wl_panel_frontmost(void)
     return g_overlay.keyboard_focus;
 }
 
-static bool wl_hotkey_register(const char *keys, void (*cb)(void *), void *ud)
-{
-    (void)cb; (void)ud;
-    if (!keys || !keys[0])
-        LOG_INFO("keybindings.open is empty — daemon hotkey disabled; bind `curuk panel` in the compositor");
-    else
-        LOG_INFO("Wayland cannot grab '%s'; bind a compositor key to `curuk panel`", keys);
-    return true;
-}
-
-static void wl_hotkey_unregister_all(void) {}
 /* Wayland has no global grab; the desktop binds `curuk panel` instead. */
 static bool wl_rebind(const char *keys) { (void)keys; return true; }
 
@@ -1136,6 +1196,19 @@ static void wl_dispatch(void)
         g_running = false;
 }
 
+/* A new surface, because the clicked window now holds the keyboard focus. */
+static void reshow_step(void)
+{
+    if (portal_busy(g_portal)) {
+        reshow_at = now_ms() + RESHOW_SETTLE_MS;
+    } else if ((int32_t)(now_ms() - reshow_at) >= 0) {
+        reshow = panel_active = false;
+        overlay_destroy();
+        wl_panel_acquire();
+        overlay_redraw_internal();
+    }
+}
+
 static void wl_run(void)
 {
     int ipcfd = ipc_server_fd();
@@ -1150,25 +1223,9 @@ static void wl_run(void)
         nfds++;
     }
     while (g_running) {
-        wl_display_flush(g_display);
         if (g_portal) {
             /* Drain portal signals (session closed) and keep the portal
                mapping in step with live wl_output layout updates. */
-            portal_dispatch(g_portal);
-            if (portal_revoked(g_portal) && panel_active)
-                panel_close();
-        }
-        int timeout = 100;
-        int n = nfds + portal_poll_prepare(g_portal, fds + nfds, &timeout);
-        int polled = poll(fds, (nfds_t)n, timeout);
-        portal_poll_check(g_portal, polled < 0 ? NULL : fds + nfds);
-        if (polled < 0)
-            continue;
-        if (fds[0].revents & POLLIN)
-            wl_dispatch();
-        else
-            wl_display_dispatch_pending(g_display);
-        if (g_portal) {
             portal_dispatch(g_portal);
             if (portal_revoked(g_portal) && panel_active)
                 panel_close();
@@ -1185,6 +1242,26 @@ static void wl_run(void)
            newest state now that release events were dispatched. */
         if (g_overlay.visible && g_overlay.configured && g_overlay.redraw_pending)
             overlay_redraw_internal();
+        int timeout = glide_step();
+        if (reshow) {
+            reshow_step();
+            timeout = timeout < 0 ? 10 : timeout;
+        }
+        /* A roundtrip above may have queued events that poll() cannot see. */
+        int queued = wl_display_dispatch_pending(g_display);
+        if (queued < 0)
+            break;
+        if (queued > 0)
+            continue;
+        bool blocked = wl_display_flush(g_display) < 0 && errno == EAGAIN;
+        fds[0].events = (short)(blocked ? POLLIN | POLLOUT : POLLIN);
+        int n = nfds + portal_poll_prepare(g_portal, fds + nfds, &timeout);
+        int polled = poll(fds, (nfds_t)n, timeout);
+        portal_poll_check(g_portal, polled < 0 ? NULL : fds + nfds);
+        if (polled < 0)
+            continue;
+        if (fds[0].revents & (POLLIN | POLLERR | POLLHUP))
+            wl_dispatch();
         if (nfds > 1 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))
             ipc_dispatch();
     }
@@ -1197,11 +1274,11 @@ static const struct platform_ops wl_ops = {
     .mouse_dclick = wl_mouse_dclick,
     .mouse_scroll = wl_mouse_scroll,
     .mouse_drag = wl_mouse_drag,
-    .hotkey_register = wl_hotkey_register,
-    .hotkey_unregister_all = wl_hotkey_unregister_all,
     .panel_acquire = wl_panel_acquire,
+    .key_label = wl_key_label,
     .panel_release = wl_panel_release,
     .panel_draw = wl_panel_draw,
+    .panel_animate = wl_panel_animate,
     .panel_frontmost = wl_panel_frontmost,
     .panel_scope = wl_panel_scope,
     .scope_is_output = true,

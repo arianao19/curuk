@@ -6,7 +6,9 @@
 #include "curuk.h"
 #include "config.h"
 #include "ipc.h"
+#include "hotkey.h"
 #include "ipc_parse.h"
+#include "keys.h"
 #include "panel.h"
 #include "platform_draw.h"
 #include "shell.h"
@@ -16,8 +18,14 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #endif
+#include <time.h>
 #include <unistd.h>
 
 #ifdef _WIN32
@@ -190,6 +198,12 @@ press(const char *keys)
         panel_key((unsigned char)*keys);
 }
 
+static bool
+rect_holds(Rect outer, double x, double y, double w, double h)
+{
+    return outer.x <= x && outer.y <= y && outer.x + outer.w >= x + w && outer.y + outer.h >= y + h;
+}
+
 static void
 assert_mouse_untouched(void)
 {
@@ -355,6 +369,43 @@ test_config_write(void)
     assert(strcmp(g_cfg.excluded_apps[1], "C:\\Apps\\x.exe") == 0);
     remove(path);
 
+    /* An array over several lines loads whole and is replaced whole. */
+    write_text(path, "[general]\nexcluded_apps = [ # why\n  \"KeePassXC\", # ]\n\n  \"C#] App\",\n]\ntray = false\n");
+    reset();
+    assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 2 && !g_cfg.tray);
+    assert(config_is_excluded_app(&g_cfg, "KeePassXC") && config_is_excluded_app(&g_cfg, "C#] App"));
+    assert(config_set(path, "general", "excluded_apps", "[\"a\"]"));
+    assert_text(path, "[general]\nexcluded_apps = [\"a\"]\ntray = false\n");
+    write_text(path, "[general]\nexcluded_apps = \"one\"\n");
+    reset();
+    assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 1);
+    /* A list that would lose names is an error, not a shorter list. */
+    static const char *const broken[] = {
+        "[\"a\",\n\"b\"\n", "[\"a\", b]\n", "[\"a]\n", "a\n",
+        "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]\n",
+    };
+    for (size_t i = 0; i < sizeof broken / sizeof *broken; i++) {
+        char text[128];
+        snprintf(text, sizeof text, "[general]\nexcluded_apps = %s", broken[i]);
+        write_text(path, text);
+        reset();
+        assert(!config_load(&g_cfg, path));
+    }
+    remove(path);
+#ifndef _WIN32
+    /* A symlinked config stays a symlink; its target gets the change. */
+    char target[300];
+    snprintf(target, sizeof target, "%s/target.toml", dir);
+    write_text(target, "[general]\ntray = true\n");
+    assert(symlink("target.toml", path) == 0);
+    assert(config_set(path, "general", "tray", "false"));
+    struct stat link;
+    assert(lstat(path, &link) == 0 && S_ISLNK(link.st_mode));
+    assert_text(target, "[general]\ntray = false\n");
+    remove(path);
+    remove(target);
+#endif
+
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);
     assert(config_set(sub, "general", "notify", "false"));
@@ -511,6 +562,28 @@ test_settings_save(void)
 }
 
 static void
+test_hotkey_parse(void)
+{
+    static const struct { const char *text; unsigned mods; int key; } good[] = {
+        { "alt+;", HOTKEY_ALT, ';' }, { "Ctrl+Shift+G", HOTKEY_CTRL | HOTKEY_SHIFT, 'g' },
+        { "cmd+win+Enter", HOTKEY_SUPER, '\r' }, { "option+f12", HOTKEY_ALT, HOTKEY_F1 + 11 },
+        { "f1", 0, HOTKEY_F1 }, { "f", 0, 'f' }, { "ctrl+up", HOTKEY_CTRL, 0x81 },
+        { "super+F13", HOTKEY_SUPER, 0 }, { "Print", 0, 0 },
+    };
+    static const char *const bad[] = {
+        "", "+", "alt+", "+g", "alt++", "hyper+g", "altgr+;", "ctl+g", "alt +;", "alt-;+g",
+        "ctrl+alt+shift+super+win+backspace",
+    };
+    Hotkey hk;
+    for (size_t i = 0; i < sizeof good / sizeof *good; i++)
+        assert(hotkey_parse(good[i].text, &hk) && hk.mods == good[i].mods && hk.key == good[i].key);
+    assert(hotkey_parse("super+F13", &hk) && strcmp(hk.name, "F13") == 0);
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        assert(!hotkey_parse(bad[i], &hk));
+    assert(!hotkey_parse(NULL, &hk));
+}
+
+static void
 test_ipc_parse(void)
 {
     IpcCmd cmd = {0};
@@ -521,6 +594,147 @@ test_ipc_parse(void)
     assert(ipc_parse_command("scroll 1 -3", &cmd) && cmd.type == IPC_CMD_SCROLL);
     assert(cmd.a == 1 && cmd.b == -3);
 }
+
+#ifndef _WIN32
+/* The command can arrive after the connection was accepted; it must not wait
+   for the next client, and a client that says nothing must not hold the grid. */
+/* A burst while the daemon is busy waits its turn instead of failing. */
+static void
+test_ipc_burst(void)
+{
+    char runtime[] = "/tmp/curuk-core-ipc-XXXXXX";
+    assert(mkdtemp(runtime) != NULL);
+    assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    assert(ipc_server_start());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+    int fds[40];
+    for (int i = 0; i < 40; i++) {
+        fds[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(fds[i] >= 0 && fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
+        assert(connect(fds[i], (struct sockaddr *)&addr, sizeof addr) == 0);
+    }
+    for (int i = 0; i < 40; i++) close(fds[i]);
+    ipc_server_stop();
+    assert(rmdir(runtime) == 0);
+}
+
+static void
+test_ipc_late_command(void)
+{
+    char runtime[] = "/tmp/curuk-core-ipc-XXXXXX";
+    assert(mkdtemp(runtime) != NULL);
+    assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    reset();
+    assert(ipc_server_start());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+    int silent = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(silent >= 0 && connect(silent, (struct sockaddr *)&addr, sizeof addr) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) _exit(1);
+        nanosleep(&(struct timespec){ 0, 300000000 }, NULL); /* past the silent client */
+        _exit(write(fd, "panel\n", 6) == 6 ? 0 : 1);
+    }
+    nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+    ipc_dispatch(); /* the silent client: gives up */
+    ipc_dispatch(); /* accepted before its command was written */
+    assert(panel_visible());
+    int status = 1;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+    panel_close();
+    close(silent);
+    ipc_server_stop();
+    assert(rmdir(runtime) == 0);
+}
+
+/* The read limit covers the whole client, not each byte. */
+static void
+test_ipc_slow_client(void)
+{
+    assert(ipc_server_start());
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) _exit(1);
+        for (int i = 0; i < 40 && write(fd, "x", 1) == 1; i++)
+            nanosleep(&(struct timespec){ 0, 50000000 }, NULL);
+        _exit(0);
+    }
+    struct pollfd ready = { .fd = ipc_server_fd(), .events = POLLIN };
+    assert(poll(&ready, 1, 5000) == 1);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ipc_dispatch();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    assert((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 1000);
+    assert(waitpid(child, NULL, 0) == child);
+    ipc_server_stop();
+}
+
+/* A server that never started owns nothing at its path. */
+static void
+test_ipc_stop_keeps_foreign_file(void)
+{
+    int fd = open(ipc_endpoint(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(!ipc_server_start());
+    ipc_server_stop();
+    assert(access(ipc_endpoint(), F_OK) == 0);
+    assert(unlink(ipc_endpoint()) == 0);
+}
+
+/* Daemons started together over a stale socket: exactly one wins. */
+static void
+test_ipc_start_race(void)
+{
+    enum { N = 8 };
+    for (int round = 0; round < 50; round++) {
+        struct sockaddr_un addr = { .sun_family = AF_UNIX };
+        snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ipc_endpoint());
+        int stale = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(stale >= 0 && bind(stale, (struct sockaddr *)&addr, sizeof addr) == 0);
+        close(stale);
+        int go[2], result[2], hold[2];
+        assert(pipe(go) == 0 && pipe(result) == 0 && pipe(hold) == 0);
+        for (int i = 0; i < N; i++) {
+            pid_t child = fork();
+            assert(child >= 0);
+            if (!child) {
+                char c;
+                close(go[1]);
+                close(hold[1]);
+                if (read(go[0], &c, 1) != 0) _exit(1);
+                c = ipc_server_start() ? 1 : 0;
+                if (write(result[1], &c, 1) != 1) _exit(1);
+                if (read(hold[0], &c, 1) != 0) _exit(1); /* until all have tried */
+                _exit(0);
+            }
+        }
+        close(go[0]);
+        close(go[1]);
+        int won = 0;
+        for (int i = 0; i < N; i++) {
+            char c;
+            assert(read(result[0], &c, 1) == 1);
+            won += c;
+        }
+        close(hold[0]);
+        close(hold[1]);
+        close(result[0]);
+        close(result[1]);
+        for (int i = 0; i < N; i++) assert(wait(NULL) > 0);
+        assert(won == 1);
+        assert(unlink(ipc_endpoint()) == 0);
+    }
+}
+#endif
 
 static void
 test_ipc_liveness(void)
@@ -695,7 +909,7 @@ test_secondary_and_double_click(void)
     panel_key(0x81);
     panel_key('Y');
     assert(dclicks == 1 && clicks == 0 && last_btn == MOUSE_LEFT);
-    assert(last_dclick_x == 459 && last_dclick_y == 136 && moves == 0);
+    assert(last_dclick_x == 459 && last_dclick_y == 136 && moves == 2);
     assert(!panel_visible() && g_mode == MODE_IDLE && releases == 1 && hides == 1);
     /* Both share Enter's scope guard: scope loss closes with nothing sent. */
     reset();
@@ -735,12 +949,6 @@ test_secondary_and_double_click(void)
     panel_key('a');
     panel_key('m');
     assert(clicks == 0 && dclicks == 0 && moves == 0 && !panel_visible());
-}
-
-static bool
-rect_holds(Rect outer, double x, double y, double w, double h)
-{
-    return outer.x <= x && outer.y <= y && outer.x + outer.w >= x + w && outer.y + outer.h >= y + h;
 }
 
 /* Backends clear and damage only panel_extent(), so it must cover every mark
@@ -784,7 +992,7 @@ static void
 test_drag(void)
 {
     char drag[2] = { DRAG_KEY, 0 };
-    /* The drag key is not a label, scroll key or click key. */
+    /* The drag key is not a label, movement key or click key. */
     assert(!strchr(KEYS, DRAG_KEY) && DRAG_KEY != 'h' && DRAG_KEY != 'j' &&
            DRAG_KEY != 'k' && DRAG_KEY != 'l' && DRAG_KEY != 'm' && DRAG_KEY != 'y');
     /* With no letter chosen the drag anchor is a no-op. */
@@ -799,16 +1007,15 @@ test_drag(void)
     press(drag);
     CurukBox root = panel_region();
     assert(root.x == 100 && root.y == 100 && root.w == 400 && root.h == 300);
-    panel_key(0x83); /* 459,137 */
-    panel_key(0x81); /* 459,136 */
-    assert(panel_visible() && drags == 0 && clicks == 0 && moves == 0 && scrolls == 0);
-    assert_mouse_untouched();
+    panel_key(0x83);
+    panel_key(0x81); /* 299,249: back from the whole grid's centre */
+    assert(panel_visible() && drags == 0 && clicks == 0 && moves == 2 && scrolls == 0);
     /* A fresh region selection (not the anchor) picks the drop point. */
     panel_key('q'); /* [100,180) x [100,175), aim 140,137 */
     panel_key(0x84); /* 141,137 */
     panel_key(0x82); /* 141,138 */
-    assert(panel_visible() && drags == 0 && clicks == 0 && moves == 0 && scrolls == 0);
-    assert(pointer_state.x == 700);
+    assert(panel_visible() && drags == 0 && clicks == 0 && moves == 4 && scrolls == 0);
+    assert(pointer_state.x == 141 && pointer_state.y == 138);
     /* Enter confirms: one scoped press at the anchor, move, release at drop. */
     panel_key('\r');
     assert(drags == 1 && clicks == 0 && scrolls == 0 && dclicks == 0);
@@ -827,19 +1034,20 @@ test_drag(void)
     assert(last_drag_x0 == 460 && last_drag_y0 == 137);
     assert(last_drag_x1 == 140 && last_drag_y1 == 137);
 
-    /* While anchored no click, scroll, menu, double-click or Backspace runs. */
+    /* While anchored no click, scroll, menu, double-click or Backspace runs;
+       moving does. */
     reset();
     panel_open();
     panel_key('t');
     press(drag);
-    press("jmlyhkl");
+    press("jmlyhkl\x85\x86");
     panel_key(127);
     assert(panel_visible() && drags == 0 && clicks == 0 && dclicks == 0 &&
-           moves == 0 && scrolls == 0);
+           moves == 5 && scrolls == 0);
     panel_key('\r');
-    assert(drags == 1 && !panel_visible());
+    assert(drags == 1 && last_drag_x1 == 301 && last_drag_y1 == 250 && !panel_visible());
 
-    /* Escape cancels the drag with no mouse effects. */
+    /* Escape cancels the drag with no button effects. */
     reset();
     panel_open();
     panel_key('t');
@@ -848,8 +1056,7 @@ test_drag(void)
     panel_key('q');
     panel_key(0x84);
     panel_key(27);
-    assert(!panel_visible() && drags == 0 && clicks == 0 && moves == 0 && scrolls == 0);
-    assert(pointer_state.x == 700 && pointer_state.y == 500);
+    assert(!panel_visible() && drags == 0 && clicks == 0 && moves == 1 && scrolls == 0);
 
     /* Negative coordinates are valid anchors and drops. The grid starts on the
        screen; Tab reacquires the negative window as the drop region. */
@@ -958,23 +1165,187 @@ test_arrows_any_depth_and_clamp(void)
     panel_key(0x82);
     panel_key('\r');
     assert(clicks == 1 && last_click_x == 461 && last_click_y == 138);
-    assert(moves == 0);
+    assert(moves == 2 && pointer_state.x == 461 && pointer_state.y == 138);
 
-    /* At the root (window bounds), arrows stay inside the window. */
+    /* A move places the aim, so a click needs no letter; h j k l match the arrows. */
     reset();
     panel_open();
-    for (int i = 0; i < 10; i++)
-        panel_key(0x83);
-    for (int i = 0; i < 10; i++)
-        panel_key(0x81);
+    press("10h10Kj\r");
+    assert(clicks == 1 && last_click_x == 290 && last_click_y == 241);
+
+    /* Moves stop at the edge of the grid. */
+    reset();
+    panel_open();
+    for (int i = 0; i < 9; i++)
+        press("99h99k");
+    assert(pointer_state.x == 100 && pointer_state.y == 100);
+    for (int i = 0; i < 9; i++)
+        press("99l99j");
+    assert(pointer_state.x == 499 && pointer_state.y == 399);
+
+    /* Leaving the chosen cell brings the whole grid back, aim kept. */
+    reset();
+    panel_open();
+    press("t"); /* [420,500) x [100,175), centre 460,137 */
+    press("40h");
+    assert(panel_region().w == 80 && pointer_state.x == 420);
+    press("h");
+    assert(panel_region().w == 400 && pointer_state.x == 419);
+    press("\r");
+    assert(clicks == 1 && last_click_x == 419 && last_click_y == 137);
+
+    /* A letter after a move works as before; Backspace asks for a target again. */
+    reset();
+    panel_open();
+    press("hq");
+    panel_key(127);
     panel_key('\r');
-    assert(clicks == 0); /* no letter yet */
+    assert(clicks == 0);
     panel_key('q');
     CurukBox r = panel_region();
     assert(r.x == 100 && r.y == 100 && r.w == 80 && r.h == 75);
     panel_key('\r');
     assert(last_click_x == 140 && last_click_y == 137);
     assert(clicks == 1);
+}
+
+static bool animating;
+static void mock_animate(bool on) { animating = on; }
+
+static void
+run_ticks(double seconds, double dt)
+{
+    for (double t = 0; t < seconds; t += dt)
+        panel_tick(dt);
+}
+
+/* Held movement keys on a backend that has frames and key releases. */
+static void
+test_glide(void)
+{
+    struct platform_ops ops = test_ops;
+    ops.panel_animate = mock_animate;
+    reset();
+    g_ops = &ops;
+    scope_state.x = scope_state.y = 0;
+    scope_state.w = 800;
+    scope_state.h = 600;
+    pointer_state = (Point){ 10, 300 };
+
+    /* A tap is one point however long the frame takes; key repeat adds none. */
+    panel_open();
+    panel_key('l');
+    assert(animating && pointer_state.x == 11);
+    panel_key('l');
+    panel_tick(0.05);
+    assert(pointer_state.x == 11);
+    panel_key_up('l');
+    assert(!animating);
+    run_ticks(1, 0.01);
+    assert(pointer_state.x == 11 && moves == 1);
+
+    /* Held: starts slowly, speeds up, stops at the edge and on release. */
+    panel_key('l');
+    run_ticks(0.3, 0.01);
+    double early = pointer_state.x - 12;
+    assert(early > 0 && early < 20);
+    run_ticks(0.3, 0.01);
+    assert(pointer_state.x - 12 - early > 2 * early);
+    run_ticks(2, 0.01);
+    assert(pointer_state.x == 799 && pointer_state.y == 300);
+    panel_key_up('l');
+    int stopped = moves;
+    run_ticks(1, 0.01);
+    assert(moves == stopped && !animating);
+
+    /* Two keys move diagonally; letting go of one keeps the other; h and Left
+       are separate keys; opposite keys cancel out. */
+    panel_key('h');
+    panel_key('k');
+    run_ticks(0.5, 0.01);
+    double dx = 799 - pointer_state.x, dy = 300 - pointer_state.y;
+    assert(dx > 5 && dx == dy);
+    panel_key_up('k');
+    double y = pointer_state.y;
+    panel_key(KEY_LEFT);
+    panel_key_up('h');
+    double x = pointer_state.x;
+    run_ticks(0.05, 0.01);
+    assert(animating && pointer_state.x < x && pointer_state.y == y);
+    panel_key('l');
+    x = pointer_state.x;
+    run_ticks(0.2, 0.01);
+    assert(pointer_state.x == x);
+    panel_key_up('l');
+    panel_key_up(KEY_LEFT);
+    assert(!animating);
+
+    /* Shift turns a glide into a scroll; letting Shift go resumes moving. */
+    panel_key('j');
+    run_ticks(0.3, 0.01);
+    y = pointer_state.y;
+    panel_key('j' | KEY_SHIFT);
+    run_ticks(0.3, 0.01);
+    assert(!animating && scrolls == 1 && pointer_state.y == y);
+    panel_key('j');
+    assert(animating && pointer_state.y == y + 1);
+    panel_key_up('j');
+
+    /* A stall or a bad clock never makes it jump. */
+    pointer_state.x = -1;
+    panel_key('l');
+    run_ticks(0.21, 0.01);
+    x = pointer_state.x;
+    panel_tick(1000);
+    assert(pointer_state.x - x < 10);
+    x = pointer_state.x;
+    panel_tick(-5);
+    panel_tick(0);
+    assert(pointer_state.x == x);
+
+    /* While gliding only the crosshair is painted, and damaged. */
+    Rect e = panel_extent();
+    assert(e.w < 60 && rect_holds(e, pointer_state.x - 12, pointer_state.y - 12, 25, 25));
+
+    /* Closing, clicking or losing the keyboard stops it. */
+    panel_key('\r');
+    assert(!panel_visible() && !animating && clicks == 1);
+    stopped = moves;
+    panel_tick(0.05);
+    panel_key_up('l');
+    assert(moves == stopped);
+    panel_open();
+    panel_key('j');
+    assert(animating);
+    frontmost = false;
+    panel_tick(0.01);
+    assert(!animating);
+    frontmost = true;
+    panel_key('j');
+    panel_key('l');
+    panel_key_up(0);
+    assert(!animating);
+    panel_key(27);
+
+    /* The time across is the same on any display and at any frame rate. */
+    double secs[3];
+    const double widths[3] = { 1280, 2560, 5120 }, dts[3] = { 1 / 60.0, 1 / 144.0, 1 / 240.0 };
+    for (int i = 0; i < 3; i++) {
+        reset();
+        g_ops = &ops;
+        screen_state = (Rect){ 0, 0, widths[i], 800 };
+        scope_state.x = scope_state.y = 0;
+        scope_state.w = widths[i];
+        scope_state.h = 800;
+        pointer_state = (Point){ 0, 400 };
+        panel_open();
+        panel_key('l');
+        for (secs[i] = 0; pointer_state.x < widths[i] - 1; secs[i] += dts[i])
+            panel_tick(dts[i]);
+        assert(secs[i] > 1.2 && secs[i] < 1.7);
+        panel_close();
+    }
+    assert(secs[0] - secs[2] < 0.05 && secs[2] - secs[0] < 0.05);
 }
 
 static void
@@ -1010,8 +1381,7 @@ test_undo(void)
     /* No letters left: Enter does nothing, Backspace is a no-op. */
     panel_key(127);
     panel_key('\r');
-    assert(panel_visible() && clicks == 0 && moves == 0);
-    assert_mouse_untouched();
+    assert(panel_visible() && clicks == 0 && scrolls == 0 && moves == 3);
 }
 
 static void
@@ -1023,11 +1393,11 @@ test_escape_cancels(void)
     panel_key(0x84);
     panel_key(27);
     assert(!panel_visible() && g_mode == MODE_IDLE && releases == 1 && hides == 1);
-    assert_mouse_untouched();
     /* Keys after close are ignored. */
     panel_key('\r');
     panel_key('j');
-    assert(clicks == 0 && scrolls == 0 && moves == 0);
+    panel_key(KEY_PAGE_DOWN);
+    assert(clicks == 0 && scrolls == 0 && moves == 1);
 }
 
 static void
@@ -1037,22 +1407,23 @@ test_scroll(void)
     g_cfg.scroll_step = 3;
     panel_open();
     /* Initial aim = window centre 300, 250; scroll keys work immediately. */
-    panel_key('l');
-    assert(scrolls == 1 && last_dx == 3 && last_dy == 0 && clicks == 0);
+    panel_key(KEY_PAGE_DOWN);
+    assert(scrolls == 1 && last_dx == 0 && last_dy == 3 && clicks == 0);
     assert(moves == 1 && last_move_x == 300 && last_move_y == 250);
-    panel_key('l');
-    assert(scrolls == 2 && last_dx == 3 && last_move_x == 300 && last_move_y == 250);
-    panel_key('h');
-    assert(scrolls == 3 && last_dx == -3 && last_dy == 0);
-    panel_key('j');
-    assert(scrolls == 4 && last_dx == 0 && last_dy == 3);
-    panel_key('j');
-    assert(scrolls == 5 && last_dx == 0 && last_dy == 3);
-    panel_key('k');
-    assert(scrolls == 6 && last_dx == 0 && last_dy == -3);
-    /* Uppercase scrolls too. */
-    panel_key('L');
-    assert(scrolls == 7 && last_dx == 3);
+    panel_key(KEY_PAGE_DOWN);
+    assert(scrolls == 2 && last_dy == 3);
+    panel_key(KEY_PAGE_UP);
+    assert(scrolls == 3 && last_dx == 0 && last_dy == -3);
+    /* Shift and a movement key scroll that way, from the same point. */
+    const struct { int key; double dx, dy; } way[] = {
+        { 'h', -3, 0 }, { 'j', 0, 3 }, { 'k', 0, -3 }, { 'L', 3, 0 },
+        { KEY_LEFT, -3, 0 }, { KEY_DOWN, 0, 3 }, { KEY_UP, 0, -3 }, { KEY_RIGHT, 3, 0 },
+    };
+    for (int i = 0; i < 8; i++) {
+        panel_key(way[i].key | KEY_SHIFT);
+        assert(scrolls == 4 + i && last_dx == way[i].dx && last_dy == way[i].dy);
+    }
+    scrolls = moves = 3;
     /* The aim is preserved across scrolls: moves keep going to that point. */
     assert(last_move_x == 300 && last_move_y == 250 && moves == scrolls);
     /* After letters + nudge, scroll aims at the displayed crosshair. */
@@ -1061,13 +1432,23 @@ test_scroll(void)
     panel_key('d');
     panel_key(0x82);
     CurukBox r = panel_region();
-    panel_key('j');
-    assert(scrolls == 8 && last_dx == 0 && last_dy == 3);
+    panel_key(KEY_PAGE_DOWN);
+    assert(scrolls == 4 && last_dx == 0 && last_dy == 3);
     assert(last_move_x == r.x + r.w / 2 && last_move_y == r.y + r.h / 2 + 1);
     /* Config step is honoured. */
     g_cfg.scroll_step = 7;
-    panel_key('j');
-    assert(scrolls == 9 && last_dy == 7 && clicks == 0 && panel_visible());
+    panel_key(KEY_PAGE_DOWN);
+    assert(scrolls == 5 && last_dy == 7 && clicks == 0 && panel_visible());
+    /* Digits multiply the next scroll or nudge only, and are capped. */
+    press("5\x86");
+    assert(last_dy == 35);
+    press("\x86");
+    assert(last_dy == 7);
+    press("12\x85");
+    assert(last_dy == -84);
+    press("99999\x86");
+    assert(last_dy == 7 * 99);
+    scrolls = 9;
     /* Junk keys (unbound characters, Tab, space) do nothing. */
     press("\t 127;,");
     assert(scrolls == 9 && clicks == 0);
@@ -1081,7 +1462,7 @@ test_initial_aim_uses_cursor_inside_window(void)
     reset();
     pointer_state = (Point){ 250, 200 };
     panel_open();
-    panel_key('j');
+    panel_key(KEY_PAGE_DOWN);
     assert(scrolls == 1 && moves == 1);
     assert(last_move_x == 250 && last_move_y == 200);
     panel_key(27);
@@ -1090,7 +1471,7 @@ test_initial_aim_uses_cursor_inside_window(void)
     reset();
     pointer_state = (Point){ 700, 500 };
     panel_open();
-    panel_key('k');
+    panel_key(KEY_PAGE_UP);
     assert(moves == 1 && last_move_x == 300 && last_move_y == 250);
     panel_key(27);
     panel_key('\r');
@@ -1140,7 +1521,7 @@ test_scope_guard(void)
     panel_open();
     panel_key('a');
     scope_state.pid = 8;
-    panel_key('j');
+    panel_key(KEY_PAGE_DOWN);
     assert(scrolls == 0 && moves == 0 && !panel_visible());
 
     reset();
@@ -1156,6 +1537,7 @@ test_scope_guard(void)
     frontmost = false;
     panel_key('\r');
     panel_key('j');
+    panel_key(KEY_PAGE_DOWN);
     assert(clicks == 0 && moves == 0 && scrolls == 0 && panel_visible());
     frontmost = true;
     panel_key('\r');
@@ -1192,7 +1574,7 @@ test_open_guards(void)
     scope_state.pid = 0;
     panel_open();
     assert(panel_visible() && grabs == 1 && shows == 1);
-    panel_key('l');
+    panel_key(KEY_PAGE_DOWN);
     assert(scrolls == 1 && last_move_x == 300 && last_move_y == 250);
     panel_close();
     assert(releases == 1 && hides == 1);
@@ -1223,7 +1605,7 @@ test_draw_and_toggle_close(void)
     pointer_state = (Point){ 100, 100 };
     panel_open();
     assert(draws == 1);
-    press("ljhk");
+    press("\x85\x86\x85\x86");
     assert(draws == 1 && scrolls == 4 && moves == 4);
     panel_key(0x81);
     panel_key(0x83);
@@ -1340,7 +1722,7 @@ test_display_grid(void)
     panel_open();
     CurukBox r = panel_region();
     assert(r.x == 0 && r.y == 0 && r.w == 800 && r.h == 600);
-    panel_key('j');
+    panel_key(KEY_PAGE_DOWN);
     assert(scrolls == 1 && last_move_x == 700 && last_move_y == 500);
     /* Focus moving to another window does not cancel. */
     panel_key('q');
@@ -1418,6 +1800,105 @@ test_display_grid(void)
     panel_key(27);
 }
 
+static void
+test_repeat_and_stay_open(void)
+{
+    char drag[2] = { DRAG_KEY, 0 };
+    /* Nothing to repeat yet: '.' is a no-op and the grid stays. */
+    reset();
+    panel_open();
+    press(".");
+    assert(panel_visible() && clicks == 0);
+    /* ';' needs a letter, clicks, and hands back the full grid. */
+    press(";");
+    assert(clicks == 0 && panel_visible());
+    press("t;");
+    assert(clicks == 1 && last_btn == MOUSE_LEFT && last_click_x == 460 && last_click_y == 137);
+    assert(panel_visible() && panel_region().w == 400 && hides == 0);
+    press("\x86"); /* the aim stays on the clicked point */
+    assert(last_move_x == 460 && last_move_y == 137);
+    press("ta;q\r");
+    assert(clicks == 3 && last_click_x == 140 && last_click_y == 137 && !panel_visible());
+    /* '.' repeats the kind and the point, from a fresh grid, and closes. */
+    panel_open();
+    press(".");
+    assert(clicks == 4 && last_click_x == 140 && last_btn == MOUSE_LEFT && !panel_visible());
+    panel_open();
+    press("tm");
+    panel_open();
+    press(".");
+    assert(clicks == 6 && last_btn == MOUSE_RIGHT && last_click_x == 460);
+    panel_open();
+    press("qy");
+    panel_open();
+    press(".");
+    assert(dclicks == 2 && last_dclick_x == 140);
+    panel_open();
+    press("t");
+    press(drag);
+    press("q;.\r"); /* ';' and '.' are inert while a drag is anchored */
+    panel_open();
+    press(".");
+    assert(drags == 2 && last_drag_x0 == 460 && last_drag_x1 == 140 && clicks == 6);
+    /* Scope loss and a point that is off every display send nothing. */
+    panel_open();
+    scope_state.identity = 9;
+    press(".");
+    assert(drags == 2 && !panel_visible());
+    scope_state.identity = 3;
+    screen_state = (Rect){ 0, 0, 300, 600 };
+    panel_open();
+    press(".");
+    assert(drags == 2 && !panel_visible());
+    /* Counted nudges move that many pixels and stop at the edge. */
+    reset();
+    panel_open();
+    press("t20");
+    panel_key(0x83);
+    press("99");
+    panel_key(0x81);
+    press("\r");
+    assert(last_click_x == 440 && last_click_y == 100);
+}
+
+static char drawn[256];
+static void mock_text(double x, double y, const char *text, uint32_t c, double size)
+{
+    (void)x; (void)y; (void)c; (void)size;
+    strncat(drawn, text, sizeof drawn - strlen(drawn) - 1);
+}
+static void mock_fill(Rect r, uint32_t c) { (void)r; (void)c; }
+static void mock_rect(Rect r, uint32_t c, double w) { (void)r; (void)c; (void)w; }
+static bool mock_label(char us, char out[CURUK_LABEL_MAX])
+{
+    if (us == 'q') { memcpy(out, "\xd0\xb9", 3); return true; } /* Cyrillic */
+    if (us == 'w') { out[0] = '\0'; return true; }
+    return false;
+}
+
+/* Labels come from the layout, falling back to the US character. */
+static void
+test_layout_labels(void)
+{
+    int row, col;
+    assert(us_position(';', &row, &col) && row == 2 && col == 9);
+    assert(us_position('1', &row, &col) && row == 0 && col == 0);
+    assert(!us_position('Q', &row, &col) && !us_position(0, &row, &col));
+    for (const char *k = PANEL_KEYS "hjklmy;."; *k; k++)
+        assert(us_position(*k, &row, &col)); /* every grid key has a position */
+    platform_draw_set(mock_fill, mock_rect, mock_text);
+    reset();
+    struct platform_ops ops = test_ops;
+    ops.key_label = mock_label;
+    g_ops = &ops;
+    panel_open();
+    drawn[0] = '\0';
+    panel_draw(screen_state);
+    assert(strcmp(drawn, "\xd0\xb9" "wertasdfgzxcvbnuiop") == 0);
+    panel_close();
+    g_ops = &test_ops;
+}
+
 int
 main(void)
 {
@@ -1434,7 +1915,15 @@ main(void)
     test_reload();
     test_settings_save();
     test_ipc_parse();
+    test_hotkey_parse();
     test_ipc_liveness();
+#ifndef _WIN32
+    test_ipc_late_command();
+    test_ipc_burst();
+    test_ipc_slow_client();
+    test_ipc_stop_keeps_foreign_file();
+    test_ipc_start_race();
+#endif
     test_labels();
     test_two_step_and_case();
     test_partition();
@@ -1443,6 +1932,7 @@ main(void)
     test_drag();
     test_extent_covers_drawing();
     test_arrows_any_depth_and_clamp();
+    test_glide();
     test_undo();
     test_escape_cancels();
     test_scroll();
@@ -1454,7 +1944,12 @@ main(void)
     test_window_clipped_to_screen();
     test_display_follows_window_not_cursor();
     test_display_grid();
+    test_repeat_and_stay_open();
+    test_layout_labels();
 #ifndef _WIN32
+    char lock[128];
+    snprintf(lock, sizeof lock, "%s.lock", ipc_endpoint());
+    assert(unlink(lock) == 0);
     assert(rmdir(runtime) == 0);
 #endif
     puts("core tests passed");

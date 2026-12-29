@@ -21,13 +21,18 @@ I wanted to keep my hands on the keyboard, partly for speed and partly to give m
 | --- | --- |
 | grid letter | zoom into that cell |
 | Enter / `m` / `y` | left click / right click / double-click |
-| `h` `j` `k` `l` | scroll left / down / up / right |
-| arrows | move the crosshair one pixel |
+| `;` | left click and keep the grid open for the next one |
+| `.` | repeat the last click or drag at the same point; no letter needed |
+| `h` `j` `k` `l` or arrows | move the pointer: tap for one pixel, hold to glide |
+| Shift + those | scroll that way; Page Up / Page Down also work |
+| `1`-`99` | count for the next move or scroll: `20l`, `5` Shift+`j` |
 | Tab | mark the start of a drag; pick the end, then Enter |
 | Space | next display (not on Wayland) |
 | Backspace / Esc | undo one letter / close |
 
-Clicks need at least one letter first. The real pointer stays put until you click, drag or scroll.
+Keys work by position, and the grid shows what your own layout prints on them, so its shape is the same on QWERTY, Dvorak, AZERTY, Russian or Arabic. The keys above are named as on a US keyboard.
+
+Clicks need a letter or a move first. Letters only aim: the real pointer stays put until you move, click, drag or scroll.
 
 ## Build
 
@@ -63,19 +68,24 @@ Settings live in one TOML file; see [example.toml](example.toml). On Wayland, bi
 
 ## Status
 
-Version 0.3.0. "Current" means this version of the source. "Earlier build" means the 2026-12-22 build, before the grid covered the whole screen; the current one has not been run there yet.
+Version 0.3.0. On each system below, a click logger checked click, right click, double-click, drag, scroll, `;`, `.` and counts at the exact pixel, unless noted.
 
-| System | Tested |
+| System | Tested on |
 | --- | --- |
-| macOS (Apple Silicon) | current: grid opens on a real machine, core tests |
-| Linux X11 | current: click, double-click, drag, scroll and display switching under Xvfb and Xorg |
-| Linux Wayland | current: click and scroll on headless Sway |
-| Windows 11, Windows XP | earlier build; current: cross-compiles |
-| Mac OS X 10.6, FreeBSD 15, OpenBSD 8, GNOME 50, KDE Plasma 6 | earlier build |
-| NetBSD | CI build only |
+| macOS (Apple Silicon) | real machine |
+| Mac OS X 10.6.8 | virtual machine |
+| Windows 11 | real PC, 5120x2880 at 200% |
+| Windows XP | virtual machine |
+| Linux X11 | Xvfb and Xorg, including two displays |
+| Linux Wayland | headless Sway and Labwc: click, scroll, `;`, `.` and counts |
+| GNOME 50, KDE Plasma 6 (portal build) | virtual machines; one button release was lost once on KDE and did not recur in over 100 clicks |
+| FreeBSD 15, OpenBSD 8, NetBSD 11 | X11 checks under Xvfb |
+
+Keyboard layouts, including Dvorak and Russian, were tested on each of these.
 
 Known limits:
 
+- A keyboard that does Dvorak or Colemak in its own firmware looks like QWERTY to the computer: labels stay correct, but the cells do not line up with the keys. Set the layout in the operating system instead.
 - Wayland needs `zwlr_layer_shell_v1` and `zwlr_virtual_pointer_manager_v1`, or the RemoteDesktop portal in a build with `CURUK_WITH_PORTAL=1`.
 - X11 without a compositor cannot dim the screen behind the grid. Labels and lines still show.
 - Horizontal scroll needs Windows Vista or newer.
@@ -87,6 +97,7 @@ make test            # core tests
 make quality-gate    # clean build, core tests, static checks, cppcheck if installed
 xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
 sh scripts/smoke-wayland.sh
+xvfb-run -a -s '-screen 0 800x600x24' sh tests/x11/layouts.sh
 ```
 
 The config and IPC parsers have a libFuzzer harness in `tests/fuzz`.

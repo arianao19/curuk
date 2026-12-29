@@ -21,12 +21,12 @@ Log ("idle cpu_ms={0} ws_kb={1} private_kb={2} threads={3}" -f ($c.TotalProcesso
 [K]::SetCursorPos(60, 400) | Out-Null; Start-Sleep -m 200; [K]::mouse_event(2,0,0,0,[UIntPtr]::Zero); [K]::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -m 600
 $sw = New-Object Diagnostics.Stopwatch
 for ($i = 0; $i -lt $N; $i++) {
-  Key 0x11 0; Key 0x12 0; $sw.Restart(); Key 0x20 0; Key 0x20 2; Key 0x12 2; Key 0x11 2
+  Key 0x12 0; $sw.Restart(); Key 0xBA 0; Key 0xBA 2; Key 0x12 2
   do { $h = [K]::FindWindow("Curuk.Overlay", [NullString]::Value) } until (($h -ne [IntPtr]::Zero -and [K]::IsWindowVisible($h)) -or $sw.ElapsedMilliseconds -gt 2000)
   $open = $sw.Elapsed.TotalMilliseconds
   Start-Sleep -m 300; Key 0x51 0; Key 0x51 2; Start-Sleep -m 300
   Log ("enter {0:F3} open_ms {1:F2}" -f ([DateTimeOffset]::Now.ToUnixTimeMilliseconds() / 1000.0), $open)
   Key 0x0D 0; Key 0x0D 2; Start-Sleep -m 700 }
-$c.Refresh(); Log ("after ws_kb={0} private_kb={1}" -f ($c.WorkingSet64 / 1KB), ($c.PrivateMemorySize64 / 1KB))
+Start-Sleep 11; $c.Refresh(); Log ("after 11s idle ws_kb={0} private_kb={1}" -f ($c.WorkingSet64 / 1KB), ($c.PrivateMemorySize64 / 1KB))
 Stop-Process -Id $f.Id -Force; Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue
 Log "finished"

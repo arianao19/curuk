@@ -1,6 +1,9 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 #define _XOPEN_SOURCE 700
 #endif
+#ifdef __APPLE__
+#include <ApplicationServices/ApplicationServices.h>
+#endif
 #include "config.h"
 #include "shell.h"
 

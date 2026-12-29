@@ -24,14 +24,10 @@ static void macos_mouse_dclick(double x, double y);
 static void macos_mouse_scroll(double dx, double dy);
 static bool macos_mouse_drag(double x0, double y0, double x1, double y1);
 static void macos_panel_acquire(void);
-static void macos_panel_release(void);
-static void macos_panel_show(Rect screen);
-static void macos_panel_hide(void);
 static void macos_panel_draw(Rect screen);
+static void macos_panel_animate(bool on);
 static bool macos_panel_frontmost(void);
 static bool macos_panel_scope(CurukScope *scope);
-static bool macos_hotkey_register(const char *keys, void (*cb)(void *), void *ud);
-static void macos_hotkey_unregister_all(void);
 static void macos_run(void);
 static void macos_quit(void);
 static void macos_screen_bounds(Point at, Rect *r);
@@ -40,6 +36,7 @@ static void macos_cleanup(void);
 static void macos_overlay_show(Rect screen);
 static void macos_overlay_hide(void);
 static bool macos_rebind(const char *keys);
+static bool setup_event_tap(void);
 
 static const struct platform_ops macos_ops = {
     .mouse_move              = macos_mouse_move,
@@ -49,14 +46,13 @@ static const struct platform_ops macos_ops = {
     .mouse_scroll            = macos_mouse_scroll,
     .mouse_drag              = macos_mouse_drag,
     .panel_acquire           = macos_panel_acquire,
-    .panel_release           = macos_panel_release,
-    .panel_show              = macos_panel_show,
-    .panel_hide              = macos_panel_hide,
+    .panel_show              = macos_overlay_show,
+    .key_label               = macos_key_label,
+    .panel_hide              = macos_overlay_hide,
     .panel_draw              = macos_panel_draw,
+    .panel_animate           = macos_panel_animate,
     .panel_frontmost         = macos_panel_frontmost,
     .panel_scope             = macos_panel_scope,
-    .hotkey_register         = macos_hotkey_register,
-    .hotkey_unregister_all   = macos_hotkey_unregister_all,
     .run                     = macos_run,
     .quit                    = macos_quit,
     .screen_bounds           = macos_screen_bounds,
@@ -228,7 +224,7 @@ macos_overlay_show(Rect screen)
                                      screen.w, screen.h);
         if (!g_overlay_win)
             overlay_create();
-        [g_overlay_win setFrame:g_overlay_frame display:YES];
+        [g_overlay_win setFrame:g_overlay_frame display:NO]; /* drawn once, below */
         [g_overlay_view setFrame:g_overlay_win.contentView.bounds];
         [g_overlay_win orderFront:nil];
         [g_overlay_win setIgnoresMouseEvents:YES];
@@ -379,6 +375,8 @@ macos_mouse_scroll(double dx, double dy)
 {
     CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2,
         (int32_t)(-dy), (int32_t)(-dx));
+    if (e)
+        CGEventSetFlags(e, 0); /* a held Shift would turn it sideways */
     post_release_event(e);
 }
 
@@ -412,18 +410,6 @@ macos_mouse_drag(double x0, double y0, double x1, double y1)
 }
 
 static bool
-macos_hotkey_register(const char *keys, void (*cb)(void *), void *ud)
-{
-    return macos_hotkey_register_impl(keys, cb, ud);
-}
-
-static void
-macos_hotkey_unregister_all(void)
-{
-    macos_hotkey_unregister_all_impl();
-}
-
-static bool
 macos_panel_frontmost(void)
 {
     return g_frontmost;
@@ -433,28 +419,11 @@ static void
 macos_panel_acquire(void)
 {
     /* Without the tap the overlay could not be typed into or dismissed. */
-    if (g_event_tap)
+    if (setup_event_tap())
         return;
     curuk_notify("Curuk needs Accessibility access",
                  "Allow Curuk in System Settings > Privacy & Security > Accessibility.");
     panel_close();
-}
-
-static void
-macos_panel_release(void)
-{
-}
-
-static void
-macos_panel_show(Rect screen)
-{
-    macos_overlay_show(screen);
-}
-
-static void
-macos_panel_hide(void)
-{
-    macos_overlay_hide();
 }
 
 static void
@@ -465,6 +434,43 @@ macos_panel_draw(Rect screen)
         if (g_overlay_view)
             [g_overlay_view setNeedsDisplay:YES];
     });
+}
+
+/* Runs only while a movement key is held. */
+@interface CurukGlide : NSObject
+@end
+static NSTimer *g_glide = nil;
+static NSTimeInterval g_glide_at;
+@implementation CurukGlide
+- (void)tick:(NSTimer *)timer
+{
+    (void)timer;
+    if (!g_event_tap || !CGEventTapIsEnabled(g_event_tap)) {
+        panel_close(); /* the release would never arrive */
+        return;
+    }
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    double dt = now - g_glide_at;
+    g_glide_at = now;
+    panel_tick(dt);
+}
+@end
+
+static void
+macos_panel_animate(bool on)
+{
+    [g_glide invalidate];
+    g_glide = nil;
+    if (!on)
+        return;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0; /* 0 on some built-in panels */
+    CGDisplayModeRelease(mode);
+    CurukGlide *target = [[CurukGlide alloc] init];
+    g_glide_at = [[NSProcessInfo processInfo] systemUptime];
+    g_glide = [NSTimer scheduledTimerWithTimeInterval:1 / (hz > 0 ? hz : 60) target:target
+                                             selector:@selector(tick:) userInfo:nil repeats:YES];
+    [target release]; /* the timer keeps it */
 }
 
 static bool
@@ -478,8 +484,8 @@ static void on_activate(void *ud) { (void)ud; panel_open(); }
 static bool
 macos_rebind(const char *keys)
 {
-    macos_hotkey_unregister_all();
-    return !keys[0] || macos_hotkey_register(keys, on_activate, NULL);
+    macos_hotkey_unregister_all_impl();
+    return !keys[0] || macos_hotkey_register_impl(keys, on_activate, NULL);
 }
 
 static void
@@ -511,8 +517,37 @@ setup_ipc_runloop(void)
     CFRunLoopAddSource(CFRunLoopGetMain(), g_ipc_src, kCFRunLoopDefaultMode);
 }
 
-/* Key-up belonging to a key we swallowed on key-down; keep it out of the app. */
-static bool g_swallow_release = false;
+/* Keys whose press went to the grid: their repeats and release stay out of the app. */
+static bool g_swallowed[128];
+
+/* Panel key for a press or release, 0 for keys the grid does not use. */
+static int
+panel_key_for(CGKeyCode code, CGEventRef event)
+{
+    switch (code) {
+    case 36: case 76: return '\r';
+    case 53: return 27;
+    case 51: case 117: return 127;
+    case 126: return KEY_UP;
+    case 125: return KEY_DOWN;
+    case 123: return KEY_LEFT;
+    case 124: return KEY_RIGHT;
+    case 116: return KEY_PAGE_UP;
+    case 121: return KEY_PAGE_DOWN;
+    case 48: return '\t';
+    case 49: return ' ';
+    }
+    /* By position; the character only for keys outside the letter rows. */
+    int key = macos_keycode_ascii(code);
+    UniChar uc[4] = {0};
+    UniCharCount count = 0;
+    if (!key) {
+        CGEventKeyboardGetUnicodeString(event, 4, &count, uc);
+        if (count > 0 && uc[0] < 0x80)
+            key = (int)uc[0];
+    }
+    return key;
+}
 
 static CGEventRef
 key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon)
@@ -522,59 +557,49 @@ key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void
     if (type == kCGEventTapDisabledByTimeout) {
         if (g_event_tap)
             CGEventTapEnable(g_event_tap, true);
+        if (g_glide)
+            panel_close(); /* a release may have been missed */
         return event;
     }
-    if (g_mode != MODE_PANEL) {
-        g_swallow_release = false;
-        return event;
-    }
-    if (type == kCGEventKeyUp) {
-        if (g_swallow_release) {
-            g_swallow_release = false;
-            return NULL;
-        }
-        return event;
-    }
-    if (type == kCGEventTapDisabledByUserInput)
-        return event;
-    if (type != kCGEventKeyDown && type != kCGEventFlagsChanged)
-        return event;
     if (type == kCGEventFlagsChanged)
-        return NULL;
-
-    UniChar uc[4] = {0};
-    UniCharCount count = 0;
-    CGEventKeyboardGetUnicodeString(event, 4, &count, uc);
+        return g_mode == MODE_PANEL ? NULL : event;
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp)
+        return event;
     CGKeyCode code = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    int key = 0;
-    switch (code) {
-    case 36: case 76: key = '\r'; break;
-    case 53: key = 27; break;
-    case 51: case 117: key = 127; break;
-    case 126: key = 0x81; break;
-    case 125: key = 0x82; break;
-    case 123: key = 0x83; break;
-    case 124: key = 0x84; break;
-    case 120: key = 0xF706; break;
-    case 48: key = '\t'; break;
-    case 49: key = ' '; break;
-    default:
-        if (count > 0 && uc[0] < 0x80)
-            key = (int)uc[0];
-        else /* Option still held from the open chord turns letters into symbols. */
-            key = macos_keycode_ascii(code);
-        break;
+    bool *swallowed = code < 128 ? &g_swallowed[code] : NULL;
+    if (type == kCGEventKeyUp || g_mode != MODE_PANEL) {
+        bool ours = swallowed && *swallowed && (type == kCGEventKeyUp ||
+            CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat));
+        if (swallowed && (type == kCGEventKeyUp || !ours))
+            *swallowed = false;
+        if (ours && type == kCGEventKeyUp)
+            panel_key_up(panel_key_for(code, event));
+        return ours ? NULL : event;
     }
+
+    if (macos_hotkey_is_registered(code, CGEventGetFlags(event)))
+        return event; /* the hotkey itself closes the grid */
+    int key = panel_key_for(code, event);
     if (!key)
         return event;
-    g_swallow_release = true;
-    panel_key(key);
+    if (swallowed)
+        *swallowed = true;
+    panel_key(key | (CGEventGetFlags(event) & kCGEventFlagMaskShift ? KEY_SHIFT : 0));
     return NULL;
 }
 
+/* True when a working tap exists. One that macOS disabled, as when the
+   permission is withdrawn, is replaced. */
 static bool
 setup_event_tap(void)
 {
+    if (g_event_tap) {
+        if (CGEventTapIsEnabled(g_event_tap))
+            return true;
+        CFMachPortInvalidate(g_event_tap);
+        CFRelease(g_event_tap);
+        g_event_tap = NULL;
+    }
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
         CGEventMaskBit(kCGEventFlagsChanged);
     g_event_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
@@ -597,7 +622,7 @@ setup_event_tap(void)
 static void
 macos_cleanup(void)
 {
-    macos_hotkey_unregister_all();
+    macos_hotkey_unregister_all_impl();
     overlay_destroy();
     if (g_event_tap) {
         CGEventTapEnable(g_event_tap, false);
@@ -677,7 +702,7 @@ platform_init(int argc, char **argv)
     if (!g_cfg.kb_open[0]) {
         LOG_WARN("keybindings.open is empty — daemon hotkey disabled; use `curuk panel` "
                  "or bind a shortcut to launch it");
-    } else if (!macos_hotkey_register(g_cfg.kb_open, on_activate, NULL)) {
+    } else if (!macos_hotkey_register_impl(g_cfg.kb_open, on_activate, NULL)) {
         LOG_WARN("failed to register panel hotkey '%s' (taken by the system or VoiceOver, "
                  "or invalid); use `curuk panel` or change [keybindings] open", g_cfg.kb_open);
     } else {

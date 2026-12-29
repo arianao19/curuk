@@ -1,5 +1,7 @@
 #include "curuk.h"
+#include "hotkey.h"
 #include "ipc.h"
+#include "keys.h"
 #include "log.h"
 #include "panel.h"
 #include "platform_draw.h"
@@ -29,7 +31,13 @@ static RECT overlay_bounds;
 static UINT open_key;
 static UINT open_modifiers;
 static bool swallowed[256];
+static DWORD swallowed_time; /* of the last press the grid took */
+static bool open_held; /* open chord still down: its auto-repeat must not toggle */
 static bool frontmost;
+#define SURFACE_TIMER 1
+#define GLIDE_TIMER 2
+static LONGLONG glide_at;
+static Rect painted; /* panel_extent() of the last draw */
 static HWND shade; /* scrim under the colour-keyed overlay, only while the grid is open */
 static COLORREF transparency_key;
 
@@ -71,34 +79,46 @@ static void mouse_clicks(MouseBtn btn, double x, double y, UINT count)
 static void mouse_click(MouseBtn btn, double x, double y) { mouse_clicks(btn, x, y, 1); }
 static void mouse_dclick(double x, double y) { mouse_clicks(MOUSE_LEFT, x, y, 2); }
 
-/* One scoped left press at the anchor, a held move to the drop point, and a
-   release there; the release is sent whenever the press was sent. */
+/* Pixel to SendInput's 0..65535 range, rounded up so it maps back exactly. */
+static LONG absolute(double at, int origin, int size)
+{
+    return bounded_long(((at - origin) * 65536.0 + size - 1) / size);
+}
+
+/* Press at the anchor, held move, release at the drop, queued as one batch.
+   SetCursorPos would do for the position, but sends the app no held move. */
 static bool mouse_drag(double x0, double y0, double x1, double y1)
 {
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     INPUT events[3] = {0};
-    UINT width = (UINT)GetSystemMetrics(SM_CXSCREEN);
-    UINT height = (UINT)GetSystemMetrics(SM_CYSCREEN);
-    if (width == 0 || height == 0) return false;
+    if (width <= 0 || height <= 0) return false;
     if (!SetCursorPos(bounded_long(x0), bounded_long(y0))) return false;
-    events[0].type = INPUT_MOUSE;
     events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    events[1].type = INPUT_MOUSE;
-    events[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-    events[1].mi.dx = bounded_long((x1 - x0) * 65535.0 / width);
-    events[1].mi.dy = bounded_long((y1 - y0) * 65535.0 / height);
-    events[2].type = INPUT_MOUSE;
+    events[1].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    events[1].mi.dx = absolute(x1, left, width);
+    events[1].mi.dy = absolute(y1, top, height);
     events[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    bool ok = SendInput(1, &events[0], sizeof events[0]) == 1;
-    if (ok && SendInput(1, &events[1], sizeof events[1]) != 1) ok = false;
-    if (ok && !SetCursorPos(bounded_long(x1), bounded_long(y1))) ok = false;
-    if (SendInput(1, &events[2], sizeof events[2]) != 1) ok = false;
-    return ok;
+    for (int i = 0; i < 3; i++) events[i].type = INPUT_MOUSE;
+    UINT sent = SendInput(3, events, sizeof *events);
+    if (sent == 1 || sent == 2) SendInput(1, &events[2], sizeof *events); /* never leave it held */
+    return sent == 3;
 }
 
 static void mouse_scroll(double dx, double dy)
 {
-    INPUT events[2] = {0};
+    /* Applications scroll sideways when Shift is held, so lift it for the wheel. */
+    static const WORD shift[2] = { VK_LSHIFT, VK_RSHIFT };
+    bool down[2];
+    INPUT events[6] = {0};
     UINT count = 0;
+    for (int i = 0; i < 2; i++) {
+        down[i] = GetAsyncKeyState(shift[i]) < 0;
+        if (!down[i]) continue;
+        events[count].type = INPUT_KEYBOARD;
+        events[count].ki.wVk = shift[i];
+        events[count++].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
     if (dy != 0) {
         events[count].type = INPUT_MOUSE;
         events[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
@@ -108,6 +128,11 @@ static void mouse_scroll(double dx, double dy)
         events[count].type = INPUT_MOUSE;
         events[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
         events[count++].mi.mouseData = (DWORD)bounded_long(dx * WHEEL_DELTA);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!down[i]) continue;
+        events[count].type = INPUT_KEYBOARD;
+        events[count++].ki.wVk = shift[i];
     }
     if (count) SendInput(count, events, sizeof *events);
 }
@@ -185,15 +210,17 @@ static void draw_text(double x, double y, const char *text, uint32_t argb, doubl
 {
     if (!draw_dc || !(argb >> 24)) return;
     HFONT font = CreateFontA(-bounded_long(font_size), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
         FIXED_PITCH | FF_MODERN, "Courier New");
     if (!font) return;
     HGDIOBJ old_font = SelectObject(draw_dc, font);
     SetBkMode(draw_dc, TRANSPARENT);
     SetTextAlign(draw_dc, TA_BASELINE | TA_LEFT);
     SetTextColor(draw_dc, rgb(argb));
-    TextOutA(draw_dc, bounded_long(x - overlay_bounds.left),
-             bounded_long(y - overlay_bounds.top), text, (int)strlen(text));
+    WCHAR wide[CURUK_LABEL_MAX];
+    int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, CURUK_LABEL_MAX);
+    TextOutW(draw_dc, bounded_long(x - overlay_bounds.left),
+             bounded_long(y - overlay_bounds.top), wide, n > 0 ? n - 1 : 0);
     SelectObject(draw_dc, old_font);
     DeleteObject(font);
 }
@@ -235,6 +262,7 @@ static void overlay_show(Rect r)
         SetWindowPos(shade, overlay, (int)r.x, (int)r.y, (int)r.w, (int)r.h,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
     platform_draw_set_scale(window_dpi(overlay) / 96.0);
+    InvalidateRect(overlay, NULL, FALSE);
     frontmost = true;
 }
 
@@ -242,6 +270,7 @@ static void overlay_hide(void)
 {
     frontmost = false;
     ShowWindow(overlay, SW_HIDE);
+    SetTimer(overlay, SURFACE_TIMER, 10000, NULL);
     if (shade) DestroyWindow(shade); /* drops its full-screen surface */
     shade = NULL;
 }
@@ -249,7 +278,41 @@ static void overlay_hide(void)
 static void overlay_draw(Rect rect)
 {
     (void)rect;
-    if (overlay) InvalidateRect(overlay, NULL, FALSE);
+    Rect now = panel_extent(), r = rect_union(painted, now);
+    painted = now;
+    RECT b = draw_bounds(r);
+    InflateRect(&b, 2, 2); /* pen widths are rounded */
+    if (overlay) InvalidateRect(overlay, &b, FALSE);
+}
+
+static LONGLONG clock_now(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static void overlay_animate(bool on)
+{
+    glide_at = clock_now();
+    if (on) SetTimer(overlay, GLIDE_TIMER, USER_TIMER_MINIMUM, NULL);
+    else KillTimer(overlay, GLIDE_TIMER);
+}
+
+static void glide_step(void)
+{
+    /* The secure desktop (UAC, lock) keeps a release from the hook. A key that is
+       down repeats at least once a second, so silence means it is up. */
+    if (GetTickCount() - swallowed_time > 1500) {
+        panel_key_up(0);
+        return;
+    }
+    LARGE_INTEGER hz;
+    LONGLONG now = clock_now();
+    QueryPerformanceFrequency(&hz);
+    double dt = (double)(now - glide_at) / (double)hz.QuadPart;
+    glide_at = now;
+    panel_tick(dt);
 }
 
 static bool overlay_frontmost(void) { return frontmost; }
@@ -258,7 +321,8 @@ static LRESULT CALLBACK
 overlay_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
     if (message == CURUK_KEY_MESSAGE) {
-        panel_key((int)wparam);
+        if (lparam) panel_key_up((int)wparam);
+        else panel_key((int)wparam);
         return 0;
     }
     if (message == WM_PAINT) {
@@ -272,6 +336,18 @@ overlay_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         panel_draw(r);
         EndPaint(window, &paint);
         draw_dc = NULL;
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == GLIDE_TIMER) {
+        glide_step();
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == SURFACE_TIMER) {
+        /* A hidden window keeps its full-screen surface (59 MB at 5K). Shrinking it
+           costs the next open about 13 ms, so wait until the grid is idle. */
+        KillTimer(window, SURFACE_TIMER);
+        if (!frontmost)
+            SetWindowPos(window, NULL, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER);
         return 0;
     }
     if (message == WM_NCHITTEST) return HTTRANSPARENT;
@@ -288,7 +364,44 @@ static UINT pressed_modifiers(void)
     return m;
 }
 
-static int key_code(DWORD key)
+/* Set 1 scan code of a row's first key; the rest follow in order. */
+static const BYTE scan_rows[4] = { 0x02, 0x10, 0x1e, 0x2c };
+
+static UINT scan_of_us(int us)
+{
+    int row, col;
+    return us_position(us, &row, &col) ? scan_rows[row] + (UINT)col : 0;
+}
+
+static int us_of_scan(DWORD scan)
+{
+    for (int row = 0; row < 4; row++)
+        if (scan >= scan_rows[row] && scan < scan_rows[row] + 10u)
+            return us_rows[row][scan - scan_rows[row]];
+    return 0;
+}
+
+/* Layout of the focused window: each thread has its own. */
+static bool key_label(char us, char out[CURUK_LABEL_MAX])
+{
+    HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    UINT scan = scan_of_us(us), vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+    UINT mapped = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout);
+    WCHAR c = (WCHAR)mapped, typed[4];
+    /* `mapped` is always Latin for letter keys, so ask what the key types. Not
+       for accent keys (top bit): that would change what the user types next. */
+    static const BYTE no_keys_down[256];
+    if (vk && !(mapped >> 31) &&
+        ToUnicodeEx(vk, scan, no_keys_down, typed, 4, 0, layout) == 1)
+        c = typed[0];
+    if (!vk || c <= ' ') return false;
+    CharLowerBuffW(&c, 1);
+    int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, out, CURUK_LABEL_MAX - 1, NULL, NULL);
+    out[n] = '\0';
+    return n > 0;
+}
+
+static int key_code(DWORD key, DWORD scan)
 {
     if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return (int)(key - VK_NUMPAD0 + '0');
     switch (key) {
@@ -300,9 +413,14 @@ static int key_code(DWORD key)
     case VK_DOWN: return 0x82;
     case VK_LEFT: return 0x83;
     case VK_RIGHT: return 0x84;
+    case VK_PRIOR: return KEY_PAGE_UP;
+    case VK_NEXT: return KEY_PAGE_DOWN;
     case VK_SPACE: return ' ';
     default: break;
     }
+    int us = us_of_scan(scan);
+    if (us) return us;
+    /* No known position (injected without a scan code): go by the character. */
     UINT c = MapVirtualKeyA(key, MAPVK_VK_TO_CHAR);
     if (c >= 0x20 && c <= 0x7e) return (int)c;
     return 0;
@@ -316,20 +434,36 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
         DWORD vk = key->vkCode;
         if (vk < sizeof swallowed / sizeof *swallowed) {
             if (event == WM_KEYUP || event == WM_SYSKEYUP) {
-                if (swallowed[vk]) { swallowed[vk] = false; return 1; }
+                if (vk == open_key) open_held = false;
+                if (swallowed[vk]) {
+                    swallowed[vk] = false;
+                    int up = key_code(vk, key->flags & LLKHF_EXTENDED ? 0 : key->scanCode);
+                    if (up) PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)up, 1);
+                    return 1;
+                }
             } else if (g_mode == MODE_PANEL) {
                 /* The open chord dismisses (Esc toggle), never acts as a grid key. */
                 if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
                     swallowed[vk] = true;
-                    PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
+                    swallowed_time = key->time;
+                    if (!open_held) PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)27, 0);
                     return 1;
                 }
-                int k = key_code(vk);
+                int k = key_code(vk, key->flags & LLKHF_EXTENDED ? 0 : key->scanCode);
                 if (k) {
                     swallowed[vk] = true;
+                    swallowed_time = key->time;
+                    if (pressed_modifiers() & MOD_SHIFT) k |= KEY_SHIFT;
                     PostMessageA(overlay, CURUK_KEY_MESSAGE, (WPARAM)k, 0);
                     return 1;
                 }
+            } else if (swallowed[vk] && key->time - swallowed_time < 1500) {
+                /* Repeat of a press the grid took. Repeats come at most 1 s apart; the
+                   limit frees a key whose release an elevated window kept from us. */
+                swallowed_time = key->time;
+                return 1;
+            } else if (open_key && vk == open_key && pressed_modifiers() == open_modifiers) {
+                open_held = true;
             }
         }
     }
@@ -338,32 +472,33 @@ keyboard_proc(int code, WPARAM event, LPARAM lparam)
 
 static bool parse_open(const char *binding, UINT *out_mods, UINT *out_key)
 {
-    char keys[KEY_MAX];
-    size_t n = strlen(binding);
-    if (n == 0 || n >= sizeof keys) return false;
-    memcpy(keys, binding, n + 1);
-    char *token = strtok(keys, "+");
-    if (!token) return false;
-    UINT mods = 0;
-    char *next;
-    while ((next = strtok(NULL, "+")) != NULL) {
-        if (_stricmp(token, "ctrl") == 0 || _stricmp(token, "control") == 0) mods |= MOD_CONTROL;
-        else if (_stricmp(token, "alt") == 0 || _stricmp(token, "option") == 0) mods |= MOD_ALT;
-        else if (_stricmp(token, "shift") == 0) mods |= MOD_SHIFT;
-        else if (_stricmp(token, "win") == 0 || _stricmp(token, "super") == 0) mods |= MOD_WIN;
-        else return false;
-        token = next;
+    Hotkey hk;
+    if (!hotkey_parse(binding, &hk)) return false;
+    UINT key = 0;
+    if (hk.key >= HOTKEY_F1) key = (UINT)(VK_F1 + hk.key - HOTKEY_F1);
+    else switch (hk.key) {
+    case 0: return false;
+    case ' ': key = VK_SPACE; break;
+    case 27: key = VK_ESCAPE; break;
+    case '\r': key = VK_RETURN; break;
+    case '\t': key = VK_TAB; break;
+    case 127: key = VK_BACK; break;
+    case 0x81: key = VK_UP; break;
+    case 0x82: key = VK_DOWN; break;
+    case 0x83: key = VK_LEFT; break;
+    case 0x84: key = VK_RIGHT; break;
+    case KEY_PAGE_UP: key = VK_PRIOR; break;
+    case KEY_PAGE_DOWN: key = VK_NEXT; break;
+    default: {
+        SHORT mapped = VkKeyScanA((char)hk.key);
+        /* A character the layout lacks, or only prints shifted: its US position. */
+        UINT scan = mapped == -1 || HIBYTE(mapped) ? scan_of_us(hk.key) : 0;
+        key = scan ? MapVirtualKeyA(scan, MAPVK_VSC_TO_VK) : LOBYTE(mapped);
+        if (!key || (mapped == -1 && !scan)) return false;
     }
-    UINT key;
-    if (_stricmp(token, "space") == 0) key = VK_SPACE;
-    else if (_stricmp(token, "escape") == 0) key = VK_ESCAPE;
-    else if (_stricmp(token, "return") == 0 || _stricmp(token, "enter") == 0) key = VK_RETURN;
-    else if (token[0] && !token[1]) {
-        SHORT mapped = VkKeyScanA(token[0]);
-        if (mapped == -1) return false;
-        key = LOBYTE(mapped);
-    } else return false;
-    *out_mods = mods;
+    }
+    *out_mods = (hk.mods & HOTKEY_CTRL ? MOD_CONTROL : 0u) | (hk.mods & HOTKEY_ALT ? MOD_ALT : 0u) |
+                (hk.mods & HOTKEY_SHIFT ? MOD_SHIFT : 0u) | (hk.mods & HOTKEY_SUPER ? MOD_WIN : 0u);
     *out_key = key;
     return true;
 }
@@ -403,12 +538,6 @@ bool windows_hotkey_valid(const char *keys)
     return keys && parse_open(keys, &mods, &key);
 }
 
-static void panel_acquire(void) {}
-static void panel_release(void) {}
-static void panel_show(Rect screen) { overlay_show(screen); }
-static void panel_hide(void) { overlay_hide(); }
-static bool panel_scope(CurukScope *scope) { return windows_mark_context(scope); }
-
 static void windows_run(void)
 {
     MSG message;
@@ -432,15 +561,13 @@ static const struct platform_ops windows_ops = {
     .mouse_dclick = mouse_dclick,
     .mouse_scroll = mouse_scroll,
     .mouse_drag = mouse_drag,
-    .hotkey_register = hotkey_register,
-    .hotkey_unregister_all = hotkey_unregister_all,
-    .panel_acquire = panel_acquire,
-    .panel_release = panel_release,
-    .panel_show = panel_show,
-    .panel_hide = panel_hide,
+    .panel_show = overlay_show,
+    .key_label = key_label,
+    .panel_hide = overlay_hide,
     .panel_draw = overlay_draw,
+    .panel_animate = overlay_animate,
     .panel_frontmost = overlay_frontmost,
-    .panel_scope = panel_scope,
+    .panel_scope = windows_mark_context,
     .run = windows_run,
     .quit = windows_quit,
     .screen_bounds = screen_bounds,
@@ -475,7 +602,8 @@ void platform_init(int argc, char **argv)
     };
     if (!RegisterClassA(&shade_cls))
         LOG_WARN("cannot register the grid backdrop class");
-    overlay = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+    overlay = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+                              WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                               overlay_class, "Curuk", WS_POPUP, 0, 0, 0, 0,
                               NULL, NULL, instance, NULL);
     if (!overlay) {

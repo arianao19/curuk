@@ -2,7 +2,7 @@
 # Real-desktop Windows check over SSH: runs fixture + driver in the logged-in
 # console session (an interactive scheduled task; SSH sessions have no desktop).
 #   make TARGET_OS=Windows CC=x86_64-w64-mingw32-gcc-win32
-#   WIN_HOST=user@pc sh tests/windows/run.sh "q:e p:m n:y g:j"   # e=Enter m=right y=double j/k=scroll
+#   WIN_HOST=user@pc sh tests/windows/run.sh "q:e p:m n:y g:j"   # e=Enter m=right y=double j/k=scroll c=3j s=stay r=repeat d=drag to t
 #   WIN_HOST=user@pc sh tests/windows/run.sh --scale -2           # set scale step, 0 = recommended
 #   WIN_SECOND=1 WIN_HOST=user@pc sh tests/windows/run.sh "q:e"  # window on monitor 2, cursor on 1
 #   WIN_HOST=user@pc sh tests/windows/run.sh --perf                # idle cost + latency, needs curukw.exe
@@ -37,7 +37,8 @@ w 'del /q "%TEMP%\curuk\drv.log" 2>nul'
 task curukTest "run.ps1 -Seq \\\"$SEQ\\\"${WIN_SECOND:+ -Second}"
 sleep $((14 + N * 3)); until w 'type "%TEMP%\curuk\drv.log"' 2>/dev/null | grep -q finished; do sleep 3; done
 log=$(mktemp); w 'type "%TEMP%\curuk\ck.log"' >"$log"
-w 'type "%TEMP%\curuk\drv.log" & type "%TEMP%\curuk\aw.log"' | grep -E 'screen|awareness'
+w 'type "%TEMP%\curuk\drv.log" & type "%TEMP%\curuk\aw.log"' | grep -E 'screen|awareness|topmost'
+w 'type "%TEMP%\curuk\drv.log"' | grep -q 'topmost 1' || { echo 'grid opened behind other windows' >&2; exit 1; }
 set -- $(w 'type "%TEMP%\curuk\drv.log"' | head -1 | sed 's/screen \([0-9]*\)x\([0-9]*\) at \(-*[0-9]*\) \(-*[0-9]*\).*/\3 \4 \1 \2/')
 [ $# -eq 4 ] || { echo "driver produced no screen line; inspect %TEMP%\\curuk on $WIN_HOST" >&2; exit 1; }
 python3 "$here/score.py" "$log" "$SEQ" "$1" "$2" "$3" "$4"; rm -f "$log"
