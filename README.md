@@ -36,6 +36,8 @@ Clicks need a letter or a move first. Letters only aim: the real pointer stays p
 
 ## Install
 
+### macOS and Linux
+
 Install the latest release on macOS (Intel or Apple Silicon) or glibc Linux
 (x86_64 or ARM64) with one command:
 
@@ -47,7 +49,23 @@ The installer verifies the release checksum and installs `curuk` in
 `~/.local/bin`. Add that directory to your PATH, then run `curuk --version`.
 Set `CURUK_INSTALL_DIR` to an absolute path to choose another directory.
 Linux requires the runtime libraries for X11, Cairo, GTK 3, Wayland and
-xkbcommon. Windows users can download a ZIP from [Releases](https://github.com/arianao19/curuk/releases).
+xkbcommon.
+
+### Windows
+
+Paste this line into PowerShell on Windows with `curl.exe`:
+
+```powershell
+$script = curl.exe -fsSL --proto "=https" --proto-redir "=https" https://raw.githubusercontent.com/arianao19/curuk/main/install.ps1 | Out-String; if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create($script)) }
+```
+
+The installer chooses the x86, x64, or ARM64 ZIP, checks its SHA-256 digest,
+and installs `curuk.exe` and `curukw.exe` in `%LOCALAPPDATA%\Programs\Curuk`.
+Run `& "$env:LOCALAPPDATA\Programs\Curuk\curuk.exe" --version` to check it.
+Set `CURUK_INSTALL_DIR` to choose another directory. If your Windows version
+lacks PowerShell 5.1 or `curl.exe`, download the ZIP from [Releases](https://github.com/arianao19/curuk/releases).
+
+
 For BSD and other targets, build from source below.
 
 ## Build
