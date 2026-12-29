@@ -34,6 +34,22 @@ Keys work by position, and the grid shows what your own layout prints on them, s
 
 Clicks need a letter or a move first. Letters only aim: the real pointer stays put until you move, click, drag or scroll.
 
+## Install
+
+Install the latest release on macOS (Intel or Apple Silicon) or glibc Linux
+(x86_64 or ARM64) with one command:
+
+```sh
+curl --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/arianao19/curuk/main/install.sh | sh
+```
+
+The installer verifies the release checksum and installs `curuk` in
+`~/.local/bin`. Add that directory to your PATH, then run `curuk --version`.
+Set `CURUK_INSTALL_DIR` to an absolute path to choose another directory.
+Linux requires the runtime libraries for X11, Cairo, GTK 3, Wayland and
+xkbcommon. Windows users can download a ZIP from [Releases](https://github.com/arianao19/curuk/releases).
+For BSD and other targets, build from source below.
+
 ## Build
 
 ```sh
