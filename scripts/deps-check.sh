@@ -30,8 +30,8 @@ print_hints() {
 	Linux)
 		cat <<'EOF'
 Install hints:
-  Arch:   pacman -S pkgconf libx11 libxext libxinerama libxtst cairo (Wayland: wayland wayland-protocols libxkbcommon; portal: libportal)
-  Debian: apt install pkg-config libx11-dev libxext-dev libxinerama-dev libxtst-dev libcairo2-dev (Wayland: libwayland-dev wayland-protocols libxkbcommon-dev; portal: libportal-dev)
+  Arch:   pacman -S pkgconf libx11 libxext libxinerama libxtst cairo ncurses (Wayland: wayland wayland-protocols libxkbcommon; portal: libportal)
+  Debian: apt install pkg-config libx11-dev libxext-dev libxinerama-dev libxtst-dev libcairo2-dev libncurses-dev (Wayland: libwayland-dev wayland-protocols libxkbcommon-dev; portal: libportal-dev)
 EOF
 		;;
 	FreeBSD)
@@ -81,6 +81,7 @@ Linux|FreeBSD|OpenBSD|NetBSD)
 		require_pkg xinerama
 		require_pkg xtst
 		require_pkg cairo
+		if [ "$OS" = Linux ]; then require_pkg ncursesw; fi
 		if [ "${CURUK_WITH_WAYLAND:-0}" = 1 ]; then
 			require_pkg wayland-client
 			require_pkg xkbcommon

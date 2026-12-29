@@ -168,7 +168,13 @@ ifneq ($(filter Linux FreeBSD OpenBSD NetBSD,$(TARGET_OS)),)
   endif
 endif
 
-SRCS = src/main.c src/log.c src/platform_draw.c src/config.c \
+ifeq ($(TARGET_OS),Linux)
+  LIBS += -lncursesw
+else ifneq ($(TARGET_OS),Windows)
+  LIBS += -lcurses
+endif
+
+SRCS = src/settings_tui.c src/main.c src/log.c src/platform_draw.c src/config.c \
        src/ipc_parse.c src/ipc_command.c src/panel.c src/shell.c \
        $(IPC_SRC) $(PROTO_SRC) $(PLAT_SRCS)
 

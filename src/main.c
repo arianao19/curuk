@@ -79,6 +79,7 @@ static void usage(FILE *out)
         "  left_click | right_click | middle_click | double_click\n"
         "  scroll <dx> <dy>      scroll at the pointer\n"
         "  reload                re-read the config file\n"
+        "  settings --tui        edit settings in the terminal\n"
         "  settings              open the settings window\n"
         "  install | uninstall   add or remove Curuk in the app launcher\n"
         "  quit                  stop the daemon\n");
@@ -114,6 +115,9 @@ int main(int argc, char **argv)
     if (!config_path || !config_path[0])
         config_path = config_default_path();
     g_config_path = config_path;
+    if (cmd_start == argc - 2 && cmd_start >= 0 &&
+        strcmp(argv[cmd_start], "settings") == 0 && strcmp(argv[cmd_start + 1], "--tui") == 0)
+        return curuk_settings_tui(config_path);
     if (cmd_start >= 0 && cmd_start == argc - 1) {
         if (strcmp(argv[cmd_start], "settings") == 0)
             return platform_settings(config_path);
