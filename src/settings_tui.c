@@ -11,6 +11,7 @@
 
 enum { UP = 256, DOWN, LEFT, RIGHT, RESIZE, INPUT_END };
 static int width, height;
+enum Tone { NORMAL, HEADING, SELECTED };
 
 #ifdef _WIN32
 #include "../platform/windows/windows_shell.h"
@@ -61,8 +62,31 @@ static void screen_clear(void)
     width = info.srWindow.Right - origin.X + 1;
     height = info.srWindow.Bottom - origin.Y + 1;
     DWORD done;
-    for (int i = 0; i < height; ++i)
+    for (int i = 0; i < height; ++i) {
+        FillConsoleOutputAttribute(screen, info.wAttributes, width, (COORD){origin.X, origin.Y + i},
+                                   &done);
         FillConsoleOutputCharacterW(screen, L' ', width, (COORD){origin.X, origin.Y + i}, &done);
+    }
+}
+
+static void divider(int y)
+{
+    DWORD done;
+    FillConsoleOutputCharacterW(screen, L'\u2500', width, (COORD){origin.X, origin.Y + y}, &done);
+}
+
+static void tint(int y, int x, int cells, enum Tone tone)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(screen, &info))
+        return;
+    WORD attr = info.wAttributes;
+    if (tone == SELECTED)
+        attr = BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY;
+    else if (tone == HEADING)
+        attr |= FOREGROUND_INTENSITY;
+    DWORD done;
+    FillConsoleOutputAttribute(screen, attr, cells, (COORD){origin.X + x, origin.Y + y}, &done);
 }
 
 static void paint(int y, int x, const char *s, int n)
@@ -139,6 +163,7 @@ static int read_key(void)
 #include <unistd.h>
 
 static SCREEN *screen;
+static bool accent;
 static bool screen_start(void)
 {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
@@ -147,6 +172,7 @@ static bool screen_start(void)
     screen = newterm(NULL, stdout, stdin);
     if (!screen)
         return false;
+    accent = has_colors() && start_color() == OK && init_pair(1, COLOR_BLACK, COLOR_CYAN) == OK;
     raw();
     noecho();
     keypad(stdscr, TRUE);
@@ -163,6 +189,14 @@ static void screen_clear(void)
     erase();
     getmaxyx(stdscr, height, width);
 }
+static void divider(int y) { mvhline(y, 0, ACS_HLINE, width); }
+
+static void tint(int y, int x, int cells, enum Tone tone)
+{
+    attr_t attr = tone == SELECTED && !accent ? A_REVERSE : tone == NORMAL ? A_NORMAL : A_BOLD;
+    mvchgat(y, x, cells, attr, tone == SELECTED && accent ? 1 : 0, NULL);
+}
+
 static void paint(int y, int x, const char *s, int n) { mvaddnstr(y, x, s, n); }
 static void cursor(int y, int x, bool show)
 {
@@ -246,7 +280,7 @@ static void label(int y, int x, const char *s)
 
 enum { HOTKEY, STEP, TRAY, NOTIFY, APPS, SAVE, CANCEL };
 static const char *const names[] = {"Grid shortcut",      "Scroll step",   "Show tray icon",
-                                    "Show notifications", "Excluded apps", "[ Save ]",
+                                    "Show notifications", "Excluded apps", "[ Save changes ]",
                                     "[ Cancel ]"};
 
 typedef struct {
@@ -279,11 +313,11 @@ static const char *value(const Form *f, int field)
     case STEP:
         return f->step;
     case TRAY:
-        return f->draft.tray ? "[x]" : "[ ]";
+        return f->draft.tray ? "On" : "Off";
     case NOTIFY:
-        return f->draft.notify ? "[x]" : "[ ]";
+        return f->draft.notify ? "On" : "Off";
     case APPS:
-        return "[ Edit list ]";
+        return "Edit list >";
     default:
         return "";
     }
@@ -302,7 +336,20 @@ static void draw(const Form *f)
         cursor(0, 0, false);
         return;
     }
-    label(0, 0, f->list ? "Excluded apps" : "Curuk Settings");
+    const char *title = f->list ? "Excluded apps" : width < 18 ? "Settings" : "CURUK / Settings";
+    label(0, 0, title);
+    tint(0, 0, width, HEADING);
+    bool changed = dirty(f);
+    if (f->editing) {
+        const char *previous =
+            f->list ? (f->app < f->draft.excluded_count ? f->draft.excluded_apps[f->app] : "")
+                    : value(f, f->field);
+        changed |= strcmp(f->edit, previous) != 0;
+    }
+    if (changed) {
+        const char *badge = width >= 34 ? "Unsaved changes" : "*";
+        label(0, width - (int)strlen(badge), badge);
+    }
     if (f->confirm || f->help) {
         label(1, 0, f->confirm ? "Discard changes?" : "Arrows: navigate");
         label(2, 0, f->confirm ? "Y: discard" : "Enter: edit/done");
@@ -313,16 +360,41 @@ static void draw(const Form *f)
         return;
     }
     int stride = !f->list && width < 42 ? 2 : 1;
+    bool grouped = !f->list && height >= 11 + stride * 5;
+    int top = grouped ? 3 : 1;
     int capacity = (height - 3) / stride;
     int focus = f->list ? f->app : f->field;
     int last = f->list ? list_end(f) : CANCEL;
-    int first = focus >= capacity ? focus - capacity + 1 : 0;
+    int first = !grouped && focus >= capacity ? focus - capacity + 1 : 0;
     int cy = 0, cx = 0;
-    for (int i = first; i <= last && i - first < capacity; ++i) {
-        int y = 1 + (i - first) * stride;
+    if (grouped) {
+        divider(1);
+        divider(height - 5);
+        label(2, 1, "Keyboard & pointer");
+        tint(2, 0, width, HEADING);
+        int desktop = top + 2 * stride + 1;
+        label(desktop, 1, "Desktop");
+        tint(desktop, 0, width, HEADING);
+    }
+    for (int i = first; i <= last && (grouped || i - first < capacity); ++i) {
+        int y = top + (i - first) * stride;
+        if (grouped && i >= TRAY)
+            y += 2;
+        int row = y;
         int x = 2;
-        label(y, 0, i == focus ? ">" : " ");
         const char *v;
+        if (grouped && i >= SAVE) {
+            int button = i == SAVE ? 1 : 20;
+            if (width < 32)
+                button = 1;
+            y = height - 4 + (width < 32 && i == CANCEL);
+            label(y, button, names[i]);
+            if (i == focus)
+                tint(y, button, (int)strlen(names[i]), SELECTED);
+            continue;
+        }
+        if (i == focus)
+            label(y, 0, ">");
         if (f->list) {
             v = i == last                      ? "[ Back ]"
                 : i == f->draft.excluded_count ? "[ Add app ]"
@@ -332,8 +404,12 @@ static void draw(const Form *f)
             v = value(f, i);
             if (stride == 2)
                 ++y;
-            else
-                x = 22;
+            else {
+                int cells = cursor_columns(v, (int)strlen(v));
+                x = f->editing && i == focus ? 22 : width - 2 - cells;
+                if (x < 22)
+                    x = 22;
+            }
         }
         if (f->editing && i == focus) {
             int start = f->pos >= width - x ? f->pos - (width - x) + 1 : 0;
@@ -344,8 +420,21 @@ static void draw(const Form *f)
             v = f->edit + start;
         }
         label(y, x, v);
+        if (i == focus) {
+            tint(row, 0, width, SELECTED);
+            if (row != y)
+                tint(y, 0, width, SELECTED);
+        }
     }
-    label(height - 2, 0, f->message ? f->message : first + capacity <= last ? "More below" : "");
+    static const char *const tips[] = {"Shortcut that opens the grid.",
+                                       "Distance per scroll action. Choose 1-64.",
+                                       "Show Curuk in the tray or menu bar.",
+                                       "Show desktop notifications.",
+                                       "Choose apps where the grid stays closed.",
+                                       "Write changes to the configuration file.",
+                                       "Exit the settings editor."};
+    const char *tip = f->list ? "One application per entry." : tips[f->field];
+    label(height - 2, 0, f->message ? f->message : tip);
     const char *hint = f->editing ? "Enter: done  Esc: undo"
                        : f->list  ? "Enter: edit  D: delete  Esc: back"
                                   : "Arrows: select  Enter: open  Space: toggle  ?: help";
