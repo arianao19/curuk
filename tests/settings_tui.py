@@ -23,6 +23,7 @@ def expect(fd, text):
         remaining = deadline - time.monotonic()
         assert remaining > 0 and select.select([fd], [], [], remaining)[0], (text, output)
         output += os.read(fd, 65536)
+    return output
 
 
 def exercise(config, save):
@@ -32,10 +33,15 @@ def exercise(config, save):
     process = subprocess.Popen(["./curuk", "-c", config, "settings", "--tui"],
                                stdin=child, stdout=child, stderr=child, env=env)
     try:
-        expect(terminal, b"Grid shortcut")
+        opening = expect(terminal, b"?: help")
+        for label in (b"Keyboard & pointer", b"Grid shortcut", b"Desktop", b"Shortcut that opens"):
+            assert label in opening, (label, opening)
+        assert b"Unsaved changes" not in opening
         os.write(terminal, b"\t\r")
         expect(terminal, b"Enter: done")
-        os.write(terminal, b"\x7f1")
+        os.write(terminal, b"\x7f")
+        expect(terminal, b"Unsaved changes")
+        os.write(terminal, b"1")
         expect(terminal, b"1")
         resize(child, 4, 12)
         process.send_signal(signal.SIGWINCH)
