@@ -24,10 +24,10 @@ Core model:
 
 ```sh
 # Arch
-pacman -S pkgconf libx11 libxext libxinerama libxtst cairo
+pacman -S pkgconf libx11 libxext libxinerama libxtst cairo ncurses
 
 # Debian/Ubuntu
-apt install pkg-config libx11-dev libxext-dev libxinerama-dev libxtst-dev libcairo2-dev
+apt install pkg-config libx11-dev libxext-dev libxinerama-dev libxtst-dev libcairo2-dev libncurses-dev
 ```
 
 ### BSD

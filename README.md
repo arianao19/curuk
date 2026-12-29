@@ -53,6 +53,7 @@ macOS asks for Accessibility permission. The app is ad-hoc signed, so a rebuilt 
 ```sh
 curuk             # start the daemon
 curuk panel       # open or close the grid
+curuk settings --tui  # edit curuk.toml in the terminal
 curuk settings    # hotkey, scroll step, excluded apps, start at login
 curuk scroll 0 -3
 curuk quit
