@@ -139,7 +139,7 @@ server_start_locked(const char *path)
 {
     /* Only a socket nobody answers on is stale; never steal a live one. */
     if (s_server_fd >= 0 || ipc_peer_alive()) {
-        LOG_ERR("another curuk daemon is listening on %s", path);
+        LOG_DEBUG("another curuk daemon is listening on %s", path);
         return false;
     }
 

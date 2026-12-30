@@ -28,10 +28,9 @@ ipc_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
     return DefWindowProcA(window, message, wparam, lparam);
 }
 
-bool ipc_server_start(void)
+static bool create_server(void)
 {
     /* DPI awareness comes from curuk.manifest, before any window exists. */
-    if (find_server()) return false;
     const WNDCLASSA cls = {
         .lpfnWndProc = ipc_window_proc,
         .hInstance = GetModuleHandleA(NULL),
@@ -42,6 +41,20 @@ bool ipc_server_start(void)
     ipc_window = CreateWindowExA(0, window_class, NULL, 0, 0, 0, 0, 0,
                                  HWND_MESSAGE, NULL, cls.hInstance, NULL);
     return ipc_window != NULL;
+}
+
+/* The check and the window are separate steps; the mutex keeps two daemons
+   started together from both passing the check. */
+bool ipc_server_start(void)
+{
+    HANDLE lock = CreateMutexA(NULL, FALSE, "Local\\Curuk.Ipc");
+    if (lock) WaitForSingleObject(lock, 5000);
+    bool ok = !find_server() && create_server();
+    if (lock) {
+        ReleaseMutex(lock);
+        CloseHandle(lock);
+    }
+    return ok;
 }
 
 void ipc_server_stop(void)

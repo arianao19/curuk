@@ -31,9 +31,21 @@ sleep 0.3
 xdotool key a
 wait_for grep -q 'keysym 0x61, a' "$runtime/mouse.log"
 keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log")
+# Started twice at once, exactly one becomes the daemon.
 ./curuk >"$runtime/curuk.log" 2>&1 &
 pid=$!
-wait_for grep -q 'ready (Linux/X11)' "$runtime/curuk.log"
+./curuk >"$runtime/second.log" 2>&1 &
+second=$!
+wait_for grep -q 'ready (Linux/X11)' "$runtime/curuk.log" "$runtime/second.log"
+sleep 0.5
+if grep -q 'ready (Linux/X11)' "$runtime/second.log"; then
+  kill "$pid" 2>/dev/null || true
+  if grep -q 'ready (Linux/X11)' "$runtime/curuk.log"; then kill "$second"; echo 'two daemons are running' >&2; exit 1; fi
+  pid=$second
+  mv "$runtime/second.log" "$runtime/curuk.log"
+else
+  kill "$second" 2>/dev/null || true # its settings window in a GTK build
+fi
 # With the daemon running and idle, typing still reaches the focused fixture.
 keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log" || true)
 xdotool windowfocus --sync "$window"

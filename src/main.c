@@ -153,16 +153,18 @@ int main(int argc, char **argv)
     }
     if (!g_cfg.kb_open[0])
         LOG_INFO("keybindings.open is empty — daemon hotkey disabled; use `curuk panel`");
-    if (ipc_peer_alive()) {
-        /* Started again from a launcher (no terminal): show the settings. */
-        if (!stderr_is_terminal())
-            return platform_settings(config_path);
-        fprintf(stderr, "curuk: already running (`curuk settings`, `curuk reload` or `curuk quit`)\n");
-        return 1;
-    }
     panel_init();
-    if (!ipc_server_start())
+    /* Starting the server is the one atomic test for another daemon. */
+    if (!ipc_server_start()) {
+        if (ipc_peer_alive()) {
+            /* Started again from a launcher (no terminal): show the settings. */
+            if (!stderr_is_terminal())
+                return platform_settings(config_path);
+            fprintf(stderr, "curuk: already running (`curuk settings`, `curuk reload` or `curuk quit`)\n");
+            return 1;
+        }
         LOG_WARN("IPC server could not start — CLI control disabled");
+    }
     atexit(cleanup);
     install_signal_handlers();
     platform_init(argc, argv);
