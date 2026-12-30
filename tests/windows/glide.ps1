@@ -6,10 +6,11 @@ $ErrorActionPreference = "Stop"
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing @"
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Windows.Forms;
 public class Probe : Form {
-  public static List<string> Wheel = new List<string>();
+  public static List<string> Wheel = new List<string>(), Clicks = new List<string>();
   protected override void WndProc(ref Message m) {
     if (m.Msg == 0x20A || m.Msg == 0x20E)
       Wheel.Add((m.Msg == 0x20A ? "v" : "h") + Math.Sign((short)(m.WParam.ToInt64() >> 16)) + ((m.WParam.ToInt64() & 4) != 0 ? " shift" : ""));
+    if (m.Msg == 0x201 || m.Msg == 0x204) Clicks.Add(m.Msg == 0x201 ? "left" : "right");
     base.WndProc(ref m);
   }
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -17,6 +18,7 @@ public class Probe : Form {
   [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point p);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SwapMouseButton(bool swap);
   [DllImport("user32.dll", CharSet = CharSet.Ansi)] static extern int GetClassNameA(IntPtr h, System.Text.StringBuilder s, int n);
   static string ClassOf(IntPtr h) { var s = new System.Text.StringBuilder(99); GetClassNameA(h, s, 99); return s.ToString(); }
   public static string Where() { return "under pointer " + ClassOf(WindowFromPoint(Cursor.Position)) + ", foreground " + ClassOf(GetForegroundWindow()); }
@@ -56,6 +58,14 @@ try {
   [Probe]::Key($L, $false); Wait 700; $n = X; [Probe]::Key($L, $true)
   Check ($n -gt ($m + 20)) "a lost release ends the glide ($m, then l to $n)"
   [Probe]::Key($H, $true); Tap 0x1B
+  # The same button reaches the window when a left-handed user has swapped them.
+  function Clicked { [Probe]::Clicks.Clear(); & $Exe left_click; Wait 300; & $Exe right_click; Wait 300; & $Exe left_click; Wait 300; [Probe]::Clicks -join "," }
+  $plain = Clicked
+  if ($plain) {
+    $was = [Probe]::SwapMouseButton($true)
+    try { $swapped = Clicked } finally { [void][Probe]::SwapMouseButton($was) }
+    Check ($plain -eq "left,right,left" -and $swapped -eq $plain) "clicks keep their button when Windows swaps them ($plain; $swapped)"
+  } else { "skipped: this desktop delivers no clicks ($([Probe]::Where()))" }
 } finally {
   & $Exe quit; Wait 500
   if (!$daemon.HasExited) { $daemon.Kill() }
