@@ -702,6 +702,32 @@ test_ipc_slow_client(void)
     ipc_server_stop();
 }
 
+#ifndef __APPLE__
+/* Without XDG_RUNTIME_DIR the socket sits in a private directory, or nowhere. */
+static void
+test_ipc_private_dir(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        unsetenv("XDG_RUNTIME_DIR");
+        char dir[64];
+        struct stat st;
+        snprintf(dir, sizeof dir, "/tmp/curuk-%u", (unsigned)getuid());
+        bool made = mkdir(dir, 0755) == 0 && chmod(dir, 0755) == 0;
+        assert(!made || !ipc_endpoint()[0]); /* open to others: refused */
+        if (made) assert(rmdir(dir) == 0);
+        const char *path = ipc_endpoint();
+        assert(strncmp(path, dir, strlen(dir)) == 0 && strcmp(path + strlen(dir), "/curuk.sock") == 0);
+        assert(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+        if (made) assert(rmdir(dir) == 0);
+        _exit(0);
+    }
+    int status = 1;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+}
+#endif
+
 /* A server that never started owns nothing at its path. */
 static void
 test_ipc_stop_keeps_foreign_file(void)
@@ -1929,6 +1955,9 @@ main(void)
 #ifndef _WIN32
     /* ipc_endpoint() caches its first answer: pin it to a private dir before
        any test asks, so no test can reach a real daemon's socket. */
+#ifndef __APPLE__
+    test_ipc_private_dir();
+#endif
     static char runtime[] = "/tmp/curuk-core-run-XXXXXX";
     assert(mkdtemp(runtime) != NULL);
     assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);

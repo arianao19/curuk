@@ -151,7 +151,7 @@ curuk scroll 0 -3
 curuk quit
 ```
 
-Scroll directions are logical: `dx > 0` is right, `dy > 0` is down on every backend. On Unix the socket is `$XDG_RUNTIME_DIR/curuk.sock` (absolute only); without it, macOS uses the per-user temp dir (`getconf DARWIN_USER_TEMP_DIR`) and other systems `/tmp/curuk-<uid>.sock`. It is created owner-only (0600). On Windows use `curuk.exe <command>`.
+Scroll directions are logical: `dx > 0` is right, `dy > 0` is down on every backend. On Unix the socket is `$XDG_RUNTIME_DIR/curuk.sock` (absolute only); without it, macOS uses the per-user temp dir (`getconf DARWIN_USER_TEMP_DIR`) and other systems `/tmp/curuk-<uid>/curuk.sock`, in a directory only you can access (0700). It is created owner-only (0600). On Windows use `curuk.exe <command>`.
 
 ## 9. Validation and Quality Gates
 

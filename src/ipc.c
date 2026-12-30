@@ -87,8 +87,16 @@ ipc_endpoint(void)
     }
 #endif
     if (n < 0 || (size_t)n >= sizeof s_path) {
-        n = snprintf(s_path, sizeof s_path, "/tmp/curuk-%u.sock",
-                     (unsigned)getuid());
+        /* Anyone can create a name in /tmp first and take the socket or hold the
+           lock, so use a directory that only this user can write. */
+        char dir[32];
+        struct stat st;
+        snprintf(dir, sizeof dir, "/tmp/curuk-%u", (unsigned)getuid());
+        if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && lstat(dir, &st) == 0 &&
+            S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 077) == 0)
+            n = snprintf(s_path, sizeof s_path, "%s/curuk.sock", dir);
+        else
+            LOG_ERR("%s must be a directory only you can access", dir);
     }
     if (n < 0 || (size_t)n >= sizeof s_path) {
         s_path[0] = '\0';
