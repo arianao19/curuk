@@ -567,6 +567,7 @@ static bool x11_panel_scope(CurukScope *scope)
     XkbStateRec state = {0};
     XkbGetState(dpy, XkbUseCoreKbd, &state);
     label_group = state.group;
+    if (!g_cfg.excluded_count) return true;
     Atom active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", True);
     Window window = None;
     if (active != None) {
@@ -584,7 +585,7 @@ static bool x11_panel_scope(CurukScope *scope)
         int revert;
         XGetInputFocus(dpy, &window, &revert);
         if (window == PointerRoot || window == None || window == root)
-            return false;
+            return true;
     }
     XClassHint hint = {0};
     if (!XGetClassHint(dpy, window, &hint)) {
@@ -600,39 +601,9 @@ static bool x11_panel_scope(CurukScope *scope)
             window = parent;
         }
     }
-    const char *name = hint.res_class ? hint.res_class : hint.res_name;
-    scope->excluded = config_is_excluded_app(&g_cfg, name);
-    int n = name && !scope->excluded
-        ? snprintf(scope->app, sizeof scope->app, "x11:%s", name) : -1;
+    scope->excluded = config_is_excluded_app(&g_cfg, hint.res_class ? hint.res_class : hint.res_name);
     if (hint.res_name) XFree(hint.res_name);
     if (hint.res_class) XFree(hint.res_class);
-    if (n <= 0 || (size_t)n >= sizeof scope->app)
-        return false;
-    XWindowAttributes attrs;
-    int x = 0, y = 0;
-    Window child;
-    if (!XGetWindowAttributes(dpy, window, &attrs) || attrs.map_state != IsViewable ||
-        !XTranslateCoordinates(dpy, window, root, 0, 0, &x, &y, &child))
-        return false;
-    scope->x = x;
-    scope->y = y;
-    scope->w = attrs.width;
-    scope->h = attrs.height;
-    scope->identity = window;
-    scope->pid = 0;
-    Atom pid_atom = XInternAtom(dpy, "_NET_WM_PID", True);
-    if (pid_atom != None) {
-        Atom actual;
-        int format;
-        unsigned long count, remaining;
-        unsigned char *value = NULL;
-        if (XGetWindowProperty(dpy, window, pid_atom, 0, 1, False, XA_CARDINAL,
-                               &actual, &format, &count, &remaining, &value) == Success &&
-            format == 32 && count == 1 && value)
-            scope->pid = (unsigned long)*(unsigned long *)value;
-        if (value) XFree(value);
-    }
-    /* _NET_WM_PID is optional: pid 0 is accepted with the stable window id. */
     return true;
 }
 

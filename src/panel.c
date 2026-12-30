@@ -70,8 +70,8 @@ display_scope(CurukScope *sc, Rect r)
     sc->h = r.h;
 }
 
-/* The display containing `at`, or the output on Wayland. An empty desktop has
-   no focused window and is fine; a focused excluded app is not. */
+/* The display containing `at`, or the output on Wayland. False over an excluded
+   app. */
 static bool
 read_scope(CurukScope *sc, Point at)
 {
