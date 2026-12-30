@@ -144,9 +144,10 @@ static void output_mode(void *data, struct wl_output *wo, uint32_t flags,
     int32_t w, int32_t h, int32_t refresh)
 {
     Output *o = data;
-    (void)wo; (void)refresh;
+    (void)wo;
     if ((flags & WL_OUTPUT_MODE_CURRENT) || !o->configured) {
         o->mode_w = w; o->mode_h = h;
+        o->refresh = refresh;
         output_update_size(o);
         o->configured = true;
     }
@@ -1123,13 +1124,15 @@ static void wl_panel_release(void)
     overlay_destroy();
 }
 
-#define FRAME_MS 8
 static bool animating;
-static uint32_t frame_at;
+static uint32_t frame_at, frame_ms;
 
 static void wl_panel_animate(bool on)
 {
+    int32_t hz = g_active_output ? g_active_output->refresh / 1000 : 0;
     animating = on;
+    /* One less than the refresh interval: drawing and poll() add about 1 ms. */
+    frame_ms = hz > 100 && hz <= 500 ? 1000u / (uint32_t)hz - 1 : 8;
     frame_at = now_ms();
 }
 
@@ -1137,12 +1140,12 @@ static void wl_panel_animate(bool on)
 static int glide_step(void)
 {
     uint32_t now = now_ms(), dt = now - frame_at;
-    if (animating && dt >= FRAME_MS) {
+    if (animating && dt >= frame_ms) {
         frame_at = now;
         panel_tick(dt / 1000.0);
         dt = 0;
     }
-    return animating ? (int)(FRAME_MS - dt) : -1;
+    return animating ? (int)(frame_ms - dt) : -1;
 }
 
 static void wl_panel_draw(Rect rect) { (void)rect; if (panel_active) overlay_redraw_internal(); }

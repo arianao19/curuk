@@ -24,6 +24,7 @@ struct Output {
     uint32_t global; /* registry name, to match global_remove */
     int32_t x, y, w, h;
     int32_t mode_w, mode_h, transform, scale;
+    int32_t refresh; /* mHz, 0 if unknown */
     /* xdg-output logical geometry; wl_output mode/scale is wrong at fractional
        scales (Mutter/KWin report ceil(scale)). */
     struct zxdg_output_v1 *xdg;
