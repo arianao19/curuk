@@ -156,7 +156,7 @@ int main(int argc, char **argv)
     config_defaults(&g_cfg);
     if (config_path && config_exists(config_path)) {
         if (!config_load(&g_cfg, config_path))
-            LOG_WARN("config errors in %s — using defaults for broken keys", config_path);
+            LOG_WARN("config errors in %s — the grid stays closed until they are fixed", config_path);
         else
             LOG_INFO("loaded config from %s", config_path);
     } else {

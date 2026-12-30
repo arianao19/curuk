@@ -2,6 +2,7 @@
 #include "config.h"
 #include "log.h"
 #include "platform_draw.h"
+#include "shell.h"
 
 #include <math.h>
 #include <string.h>
@@ -250,6 +251,12 @@ panel_open(void)
 {
     if (s.visible) {
         close_panel();
+        return;
+    }
+    if (g_cfg.broken) { /* it may open over an app the user excluded */
+        LOG_ERR("grid: closed until the config file is fixed and reloaded");
+        curuk_notify("Curuk cannot open the grid",
+                     "The config file has errors or cannot be read. Fix it, then run `curuk reload`.");
         return;
     }
     memset(&s, 0, sizeof s);

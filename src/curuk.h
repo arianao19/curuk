@@ -37,6 +37,7 @@ typedef struct {
     int scroll_step;
     bool tray;   /* tray / menu bar icon when the backend has one */
     bool notify; /* desktop notifications for events that block use */
+    bool broken; /* the file did not load, so excluded_apps may be incomplete */
 } Config;
 
 #define CURUK_SCREENS_MAX 16

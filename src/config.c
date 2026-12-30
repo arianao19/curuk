@@ -113,9 +113,26 @@ config_exists(const char *path)
     return access(path, F_OK) == 0 || errno != ENOENT;
 }
 
+/* fgets(), but a NUL is reported: it would hide the rest of its line, and all of
+   a UTF-16 file. */
+static bool
+read_line(char *line, size_t size, FILE *f, bool *nul)
+{
+    size_t n = 0;
+    int c;
+    while (n < size - 1 && (c = getc(f)) != EOF) {
+        *nul = *nul || c == 0;
+        line[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    line[n] = '\0';
+    return n > 0;
+}
+
 bool
 config_load(Config *cfg, const char *path)
 {
+    cfg->broken = true;
     FILE *f = fopen(path, "r");
     if (!f) {
         LOG_ERR("cannot open config %s: %s", path, strerror(errno));
@@ -124,11 +141,11 @@ config_load(Config *cfg, const char *path)
     char line[512];
     char section[64] = "";
     int lineno = 0;
-    bool ok = true;
+    bool ok = true, nul = false;
     char kb_open[KEY_MAX];
     memcpy(kb_open, cfg->kb_open, sizeof kb_open);
 
-    while (fgets(line, sizeof line, f)) {
+    while (read_line(line, sizeof line, f, &nul)) {
         lineno++;
         size_t len = strlen(line);
         if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
@@ -206,7 +223,7 @@ config_load(Config *cfg, const char *path)
                 while (*q == ',' || isspace((unsigned char)*q)) q++;
                 if (*q == ']') break;
                 if (!*q || *q == '#') {
-                    good = fgets(line, sizeof line, f) != NULL;
+                    good = read_line(line, sizeof line, f, &nul);
                     lineno++;
                     q = line;
                     continue;
@@ -232,8 +249,13 @@ config_load(Config *cfg, const char *path)
                      path, lineno, key);
         }
     }
+    if (nul || ferror(f)) {
+        LOG_ERR("config %s is not a readable text file (UTF-8)", path);
+        ok = false;
+    }
     fclose(f);
     memcpy(cfg->kb_open, kb_open, sizeof cfg->kb_open);
+    cfg->broken = !ok;
     return ok;
 }
 

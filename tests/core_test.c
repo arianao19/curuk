@@ -422,6 +422,14 @@ test_config_write(void)
     assert(f && fread(kept, 1, sizeof kept, f) == sizeof nul - 1 && fclose(f) == 0);
     assert(memcmp(kept, nul, sizeof nul - 1) == 0);
     remove(path);
+    reset();
+    assert(!config_load(&g_cfg, path));
+#ifndef _WIN32
+    assert(!config_load(&g_cfg, dir)); /* opens, but cannot be read */
+#endif
+    /* Excluded apps may be missing now: no grid until a good file loads. */
+    panel_open();
+    assert(!panel_visible() && notifies == 1);
 
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);
