@@ -195,6 +195,8 @@ main(void)
             g_test_output.next = &second;
             pump(p, 50);
             check(!portal_ready(p) && !portal_start(p), "two outputs refused");
+            pump(p, 50);
+            check(log_count("Session.Close ") == 1, "the refused session stops sharing");
             g_test_output.next = NULL;
             check(!portal_ready(p), "the old session stays closed");
             check(portal_start(p) && portal_ready(p), "a new session starts");

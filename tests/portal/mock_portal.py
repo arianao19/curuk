@@ -87,6 +87,8 @@ class Session(dbus.service.Object):
 
     @dbus_method(IF_SES, in_signature="", out_signature="")
     def Close(self):
+        with open(LOG, "a") as f:
+            f.write("Session.Close " + self.path + "\n")
         self.emit_closed()
 
 

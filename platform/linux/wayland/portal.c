@@ -379,6 +379,7 @@ bool
 portal_start(Portal *p)
 {
     if (!p || !p->portal || p->closing) return false;
+    portal_release_session(p); /* even if none can follow: it still shares the screen */
     if (!portal_take_layout(p)) {
         portal_fail(p);
         return false;
