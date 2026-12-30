@@ -45,7 +45,7 @@ expect_failure() {
 printf '#!/bin/sh\nexit 127\n' > "$FIXTURES/$asset"
 (cd "$FIXTURES" && shasum -a 256 "$asset") > "$FIXTURES/SHA256SUMS"
 expect_failure
-echo damaged >> "$FIXTURES/$asset"
+printf '#!/bin/sh\necho damaged\n' > "$FIXTURES/$asset" # runs, so only the checksum can stop it
 expect_failure
 rm "$FIXTURES/SHA256SUMS"
 expect_failure
