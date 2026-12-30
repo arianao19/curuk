@@ -46,6 +46,8 @@ if grep -q 'ready (Linux/X11)' "$runtime/second.log"; then
 else
   kill "$second" 2>/dev/null || true # its settings window in a GTK build
 fi
+# A typo is reported, not sent.
+if ./curuk lefft_click 2>/dev/null || ./curuk --bogus panel 2>/dev/null; then echo 'bad command accepted' >&2; exit 1; fi
 # With the daemon running and idle, typing still reaches the focused fixture.
 keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log" || true)
 xdotool windowfocus --sync "$window"

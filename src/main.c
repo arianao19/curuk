@@ -5,6 +5,7 @@
 #include "curuk.h"
 #include "config.h"
 #include "ipc.h"
+#include "ipc_parse.h"
 #include "log.h"
 #include "panel.h"
 #include "shell.h"
@@ -110,6 +111,12 @@ int main(int argc, char **argv)
             cmd_start = i;
             break;
         }
+        /* Finder up to macOS 10.8 passes -psn_<number>. */
+        if (strncmp(argv[i], "-psn_", 5) != 0) {
+            fprintf(stderr, "curuk: unknown option or missing value: %s\n", argv[i]);
+            usage(stderr);
+            return 1;
+        }
     }
     if (!config_path || !config_path[0])
         config_path = config_default_path();
@@ -134,6 +141,10 @@ int main(int argc, char **argv)
                 }
                 used += (size_t)n;
             }
+        }
+        if (!ipc_parse_command(cmd, &(IpcCmd){0})) {
+            fprintf(stderr, "curuk: unknown command: %s (see curuk --help)\n", cmd);
+            return 1;
         }
         if (!ipc_send_command(cmd)) {
             fprintf(stderr, "curuk: could not send command via %s\n", ipc_endpoint());
