@@ -486,6 +486,13 @@ test_reload(void)
     write_text(path, "[general\nscroll_step = 7\n");
     int before = g_cfg.scroll_step;
     assert(!curuk_reload() && g_cfg.scroll_step == before);
+#ifndef _WIN32
+    /* Unreadable is not missing: excluded_apps must survive. A symlink to itself
+       cannot be opened, not even by root. */
+    remove(path);
+    assert(symlink("curuk.toml", path) == 0);
+    assert(!curuk_reload() && g_cfg.scroll_step == before);
+#endif
 
     /* --no-tray wins over the config. */
     g_no_tray = true;

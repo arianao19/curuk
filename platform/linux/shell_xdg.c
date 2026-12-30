@@ -917,7 +917,7 @@ platform_settings(const char *config_path)
     static Form f;
     f.path = config_path;
     config_defaults(&f.cfg);
-    if (access(config_path, R_OK) == 0 && !config_load(&f.cfg, config_path))
+    if (config_exists(config_path) && !config_load(&f.cfg, config_path))
         LOG_WARN("config %s has errors; the window shows what could be read", config_path);
     f.login_was = login_enabled();
     /* GtkApplication gives one window per session: a second run presents it. */

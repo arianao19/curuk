@@ -105,6 +105,14 @@ parse_bool_strict(const char *s, bool *out)
     return true;
 }
 
+/* False only when there is no file: one that cannot be read must not pass for
+   missing, or its excluded_apps would silently stop applying. */
+bool
+config_exists(const char *path)
+{
+    return access(path, F_OK) == 0 || errno != ENOENT;
+}
+
 bool
 config_load(Config *cfg, const char *path)
 {

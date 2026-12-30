@@ -143,7 +143,7 @@ int main(int argc, char **argv)
     }
 
     config_defaults(&g_cfg);
-    if (config_path && access(config_path, R_OK) == 0) {
+    if (config_path && config_exists(config_path)) {
         if (!config_load(&g_cfg, config_path))
             LOG_WARN("config errors in %s — using defaults for broken keys", config_path);
         else
