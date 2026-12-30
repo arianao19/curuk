@@ -1179,6 +1179,10 @@ hash_output(const Output *o)
 
 static bool wl_panel_scope(CurukScope *scope)
 {
+    /* The session is over once the user stops it or the monitors change. Opening
+       the grid is the user's own act, so it may ask for consent again. */
+    if (g_portal && g_mode != MODE_PANEL && !portal_input_ready())
+        portal_start(g_portal);
     Output *o = pick_output();
     if (!o || !o->configured || !scope) return false;
     memset(scope, 0, sizeof *scope);
