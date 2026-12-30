@@ -541,6 +541,7 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
         Output *o = calloc(1, sizeof *o);
         if (!o) return;
+        o->global = name;
         o->wl = wl_registry_bind(registry, name, &wl_output_interface, version < 2 ? version : 2);
         wl_output_add_listener(o->wl, &output_listener, o);
         o->next = g_outputs;
@@ -567,8 +568,28 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
     }
 }
 
+/* An unplugged monitor. A pointer still mapped to it crashed Sway on the next
+   click, and a stale output kept the portal route refusing. */
 static void registry_remove(void *data, struct wl_registry *r, uint32_t name)
-{ (void)data; (void)r; (void)name; }
+{
+    (void)data; (void)r;
+    Output **at = &g_outputs;
+    while (*at && (*at)->global != name) at = &(*at)->next;
+    Output *o = *at;
+    if (!o) return;
+    if (g_overlay.output == o) {
+        panel_close();
+        overlay_destroy(); /* the panel may not be open yet */
+    }
+    if (pointer_output == o) {
+        zwlr_virtual_pointer_v1_destroy(g_vptr);
+        g_vptr = NULL;
+        pointer_output = NULL;
+    }
+    *at = o->next;
+    if (g_active_output == o) g_active_output = g_outputs;
+    output_destroy(o);
+}
 
 static const struct wl_registry_listener registry_listener = {
     .global = registry_global, .global_remove = registry_remove,
@@ -1088,7 +1109,7 @@ static void wl_panel_acquire(void)
     }
     if (!ok) {
         panel_active = false;
-        LOG_WARN("Wayland overlay unavailable on output %dx%d", o->w, o->h);
+        LOG_WARN("Wayland overlay unavailable"); /* the output itself may be gone */
         panel_close();
         return;
     }

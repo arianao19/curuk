@@ -57,14 +57,20 @@ overlay_destroy(void)
     g_overlay.shown_w = g_overlay.shown_h = g_overlay.shown_bw = g_overlay.shown_bh = 0;
 }
 
+void
+output_destroy(Output *o)
+{
+    if (o->xdg) zxdg_output_v1_destroy(o->xdg);
+    if (o->wl) wl_output_destroy(o->wl);
+    free(o);
+}
+
 static void outputs_destroy_all(void)
 {
     Output *o = g_outputs;
     while (o) {
         Output *next = o->next;
-        if (o->xdg) zxdg_output_v1_destroy(o->xdg);
-        if (o->wl) wl_output_destroy(o->wl);
-        free(o);
+        output_destroy(o);
         o = next;
     }
     g_outputs = NULL;
