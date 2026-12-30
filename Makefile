@@ -168,13 +168,19 @@ ifneq ($(filter Linux FreeBSD OpenBSD NetBSD,$(TARGET_OS)),)
   endif
 endif
 
-ifeq ($(TARGET_OS),Linux)
-  LIBS += -lncursesw
-else ifneq ($(TARGET_OS),Windows)
-  LIBS += -lcurses
+# Terminal settings editor. Off on Linux, where curses is an extra package.
+CURUK_WITH_TUI ?= $(if $(filter Linux,$(TARGET_OS)),0,1)
+ifeq ($(CURUK_WITH_TUI),1)
+  CFLAGS += -DCURUK_WITH_TUI
+  TUI_SRC = src/settings_tui.c
+  ifeq ($(TARGET_OS),Linux)
+    LIBS += -lncursesw
+  else ifneq ($(TARGET_OS),Windows)
+    LIBS += -lcurses
+  endif
 endif
 
-SRCS = src/settings_tui.c src/main.c src/log.c src/platform_draw.c src/config.c \
+SRCS = $(TUI_SRC) src/main.c src/log.c src/platform_draw.c src/config.c \
        src/ipc_parse.c src/ipc_command.c src/panel.c src/shell.c src/hotkey.c \
        $(IPC_SRC) $(PROTO_SRC) $(PLAT_SRCS)
 
@@ -331,7 +337,7 @@ check:
 
 deps-check:
 	CURUK_TARGET_OS="$(TARGET_OS)" CURUK_CC="$(CC)" PKG_CONFIG="$(PKG_CONFIG)" \
-		CURUK_WITH_WAYLAND="$(CURUK_WITH_WAYLAND)" ./scripts/deps-check.sh
+		CURUK_WITH_WAYLAND="$(CURUK_WITH_WAYLAND)" CURUK_WITH_TUI="$(CURUK_WITH_TUI)" ./scripts/deps-check.sh
 
 bench-latency-x11:
 	./scripts/latency-bench-x11.sh -b ./curuk

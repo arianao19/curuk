@@ -117,7 +117,11 @@ int main(int argc, char **argv)
     g_config_path = config_path;
     if (cmd_start == argc - 2 && cmd_start >= 0 &&
         strcmp(argv[cmd_start], "settings") == 0 && strcmp(argv[cmd_start + 1], "--tui") == 0)
+#ifdef CURUK_WITH_TUI
         return curuk_settings_tui(config_path);
+#else
+        return curuk_settings_text(config_path);
+#endif
     if (cmd_start >= 0 && cmd_start == argc - 1) {
         if (strcmp(argv[cmd_start], "settings") == 0)
             return platform_settings(config_path);

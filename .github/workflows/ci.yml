@@ -41,6 +41,11 @@ jobs:
         run: |
           sudo apt-get install -y sway wtype
           timeout 30s sh scripts/smoke-wayland.sh
+      - name: Terminal settings test
+        run: |
+          make clean
+          make -j2 CURUK_WITH_TUI=1
+          python3 tests/settings_tui.py
 
   sanitizers:
     runs-on: ubuntu-22.04
