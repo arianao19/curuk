@@ -275,7 +275,9 @@ static void x11_panel_draw(Rect rect)
     overlay_draw(false);
 }
 
-#define FRAME_MS 8
+/* shortcut: about 200 frames a second when the server draws one within 2 ms, else
+   about 110. Ask libXrandr for the refresh rate if faster displays need more. */
+static int frame_ms = 8;
 static bool animating;
 static double frame_at; /* ms */
 
@@ -296,13 +298,14 @@ static void x11_panel_animate(bool on)
 static int glide_step(void)
 {
     double now = now_ms(), dt = now - frame_at;
-    if (animating && dt >= FRAME_MS) {
+    if (animating && dt >= frame_ms) {
         frame_at = now;
         panel_tick(dt / 1000);
         XSync(dpy, False); /* a slow server must not queue frames past the release */
+        frame_ms = now_ms() - now < 2 ? 4 : 8;
         dt = 0;
     }
-    return animating ? (int)ceil(FRAME_MS - dt) : -1;
+    return animating ? (int)ceil(frame_ms - dt) : -1;
 }
 
 static bool x11_panel_frontmost(void)
