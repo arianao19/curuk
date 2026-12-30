@@ -212,8 +212,10 @@ publishing the following assets to the corresponding GitHub Release:
 
 - `curuk-linux-x86_64` and `curuk-linux-aarch64` (glibc, X11, Wayland, GTK 3)
 - `curuk-macos-universal` (Intel and Apple Silicon)
+- `curuk-macos-app.zip` (`Curuk.app` for Applications, ad-hoc signed: allow the first
+  start in System Settings > Privacy & Security)
 - `curuk-windows-{i686,x86_64,aarch64}.zip` (console and windowed executables)
-- `SHA256SUMS` for all six downloads
+- `SHA256SUMS` for all seven downloads
 
 Unix downloads are raw executable files. Set the executable bit after a manual
 download. BSD users can build from source using the instructions above.
