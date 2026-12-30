@@ -451,7 +451,10 @@ macos_panel_animate(bool on)
     g_glide = nil;
     if (!on)
         return;
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    CGDirectDisplayID display = CGMainDisplayID();
+    uint32_t found = 0;
+    CGGetDisplaysWithPoint(CGPointMake(g_panel_screen.x, g_panel_screen.y), 1, &display, &found);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
     double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0; /* 0 on some built-in panels */
     CGDisplayModeRelease(mode);
     CurukGlide *target = [[CurukGlide alloc] init];
