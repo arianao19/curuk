@@ -49,6 +49,7 @@ jobs:
           make clean
           make -j2 CURUK_WITH_WAYLAND=1 CURUK_WITH_GTK=1
           test "$(./curuk --version)" = "curuk ${GITHUB_REF_NAME#v}"
+          WAYLAND_DISPLAY=curuk-ci-missing timeout 30s xvfb-run -a -s '-screen 0 800x600x24' sh scripts/smoke-x11.sh
           mkdir -p dist
           cp curuk "dist/curuk-linux-$(uname -m)"
       - uses: actions/upload-artifact@v4
@@ -104,11 +105,16 @@ jobs:
         run: |
           test "$(build/macos/curuk --version)" = "curuk ${GITHUB_REF_NAME#v}"
           cp build/macos/curuk curuk-macos-universal
+          make macos-app
+          codesign --verify --strict build/macos/Curuk.app
+          ditto -c -k --keepParent build/macos/Curuk.app curuk-macos-app.zip
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v') && matrix.runner == 'macos-15'
         with:
           name: release-macos
-          path: curuk-macos-universal
+          path: |
+            curuk-macos-universal
+            curuk-macos-app.zip
           if-no-files-found: error
 
   windows-build:
@@ -249,11 +255,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          sha256sum curuk-linux-{aarch64,x86_64} curuk-macos-universal \
+          sha256sum curuk-linux-{aarch64,x86_64} curuk-macos-universal curuk-macos-app.zip \
             curuk-windows-{aarch64,i686,x86_64}.zip > SHA256SUMS
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "$REPO" --clobber curuk-* SHA256SUMS
-          else
-            gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes \
-              --title "Curuk $TAG" curuk-* SHA256SUMS
-          fi
+          gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes \
+            --title "Curuk $TAG" curuk-* SHA256SUMS
