@@ -242,29 +242,6 @@ macos_overlay_hide(void)
     });
 }
 
-static void
-macos_screen_bounds(Point at, Rect *r)
-{
-    NSScreen *primary = [[NSScreen screens] objectAtIndex:0];
-    NSPoint pt = NSMakePoint(at.x, NSMaxY(primary.frame) - at.y);
-    NSScreen *screen = primary;
-    double best = -1;
-    for (NSScreen *candidate in [NSScreen screens]) {
-        NSRect c = candidate.frame;
-        double dx = pt.x < NSMinX(c) ? NSMinX(c) - pt.x : pt.x > NSMaxX(c) ? pt.x - NSMaxX(c) : 0;
-        double dy = pt.y < NSMinY(c) ? NSMinY(c) - pt.y : pt.y > NSMaxY(c) ? pt.y - NSMaxY(c) : 0;
-        if (best < 0 || dx * dx + dy * dy < best) {
-            best = dx * dx + dy * dy;
-            screen = candidate;
-        }
-    }
-    NSRect f = screen.frame;
-    r->x = f.origin.x;
-    r->y = NSMaxY(primary.frame) - NSMaxY(f);
-    r->w = f.size.width;
-    r->h = f.size.height;
-}
-
 static int
 macos_screens(Rect *out, int max)
 {
@@ -277,6 +254,14 @@ macos_screens(Rect *out, int max)
         out[n++] = (Rect){ f.origin.x, screen_top(f), f.size.width, f.size.height };
     }
     return n;
+}
+
+static void
+macos_screen_bounds(Point at, Rect *r)
+{
+    Rect all[CURUK_SCREENS_MAX];
+    int n = macos_screens(all, CURUK_SCREENS_MAX);
+    *r = n > 0 ? nearest_screen(all, n, at) : (Rect){ 0, 0, 0, 0 };
 }
 
 static CGMouseButton cg_button(MouseBtn btn)

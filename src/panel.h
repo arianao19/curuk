@@ -24,6 +24,8 @@ typedef struct {
     int x, y, w, h;
 } CurukBox;
 
+/* The screen that holds the point, else the nearest one. n must be positive. */
+Rect nearest_screen(const Rect *screens, int n, Point at);
 void panel_init(void);
 void panel_open(void);
 /* Read the labels from the user's layout again; the caller redraws. */

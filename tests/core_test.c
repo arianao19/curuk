@@ -827,6 +827,23 @@ test_ipc_liveness(void)
 #endif
 }
 
+/* Mixed sizes, one left of the origin, a gap below the small one. */
+static void
+test_nearest_screen(void)
+{
+    static const Rect all[] = {
+        { 0, 0, 2560, 1440 }, { 2560, 360, 1920, 1080 }, { -1080, -200, 1080, 1920 },
+    };
+    static const struct { double x, y; int want; } at[] = {
+        { 0, 0, 0 }, { 2559.9, 700, 0 }, { 2560, 700, 1 }, { -0.5, 100, 2 }, { -1080, -200, 2 },
+        { 3000, 0, 1 }, { 1200, 2000, 0 }, { 9999, 9999, 1 },
+    };
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        Rect got = nearest_screen(all, 3, (Point){ at[i].x, at[i].y });
+        assert(got.x == all[at[i].want].x && got.w == all[at[i].want].w);
+    }
+}
+
 static void
 test_labels(void)
 {
@@ -1977,6 +1994,7 @@ main(void)
     test_ipc_stop_keeps_foreign_file();
     test_ipc_start_race();
 #endif
+    test_nearest_screen();
     test_labels();
     test_two_step_and_case();
     test_partition();

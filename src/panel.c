@@ -51,6 +51,25 @@ rect_ok(Rect r)
         r.w >= 1 && r.h >= 1 && r.x > -1e8 && r.y > -1e8 && r.w < 1e8 && r.h < 1e8;
 }
 
+/* A point on the edge two screens share belongs to the right or lower one. */
+Rect
+nearest_screen(const Rect *screens, int n, Point at)
+{
+    int pick = 0;
+    double best = -1;
+    for (int i = 0; i < n; i++) {
+        Rect r = screens[i];
+        double x1 = r.x + r.w, y1 = r.y + r.h;
+        double dx = at.x < r.x ? r.x - at.x : at.x >= x1 ? at.x - x1 + 1 : 0;
+        double dy = at.y < r.y ? r.y - at.y : at.y >= y1 ? at.y - y1 + 1 : 0;
+        if (best < 0 || dx * dx + dy * dy < best) {
+            best = dx * dx + dy * dy;
+            pick = i;
+        }
+    }
+    return screens[pick];
+}
+
 static bool
 scope_ok(const CurukScope *sc)
 {
