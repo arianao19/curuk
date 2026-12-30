@@ -44,6 +44,11 @@ check() {
 check 'two monitors' '128, 90, 1280, 720'
 swaymsg -q output HEADLESS-2 unplug
 sleep 0.5
+from=$(($(wc -l <"$runtime/curuk.log") + 1))
+./curuk scroll 0 3
+sleep 0.2
+if tail -n +"$from" "$runtime/curuk.log" | grep -aq 'axis('; then echo 'ok   scroll right after the unplug'
+else echo 'FAIL scroll right after the unplug sent nothing'; fail=1; fi
 check 'the small one unplugged' '192, 135, 1920, 1080'
 swaymsg -q create_output
 sleep 0.5

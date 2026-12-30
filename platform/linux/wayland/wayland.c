@@ -1047,7 +1047,7 @@ static void wl_mouse_scroll(double dx, double dy)
         (void)portal_scroll(g_portal, dx, g_layer_shell ? -dy : dy);
         return;
     }
-    if (!g_vptr) return;
+    if (!g_vptr && !map_pointer(pick_output())) return; /* its monitor was unplugged */
     uint32_t t = now_ms();
     if (dy != 0.0)
         zwlr_virtual_pointer_v1_axis(g_vptr, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
