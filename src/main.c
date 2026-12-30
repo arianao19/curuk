@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -142,7 +143,8 @@ int main(int argc, char **argv)
                 used += (size_t)n;
             }
         }
-        if (!ipc_parse_command(cmd, &(IpcCmd){0})) {
+        IpcCmd parsed = {0};
+        if (!ipc_parse_command(cmd, &parsed)) {
             fprintf(stderr, "curuk: unknown command: %s (see curuk --help)\n", cmd);
             return 1;
         }
@@ -150,6 +152,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "curuk: could not send command via %s\n", ipc_endpoint());
             return 1;
         }
+        /* `curuk quit; curuk` must not meet the old daemon on its way out. */
+        for (int i = 0; parsed.type == IPC_CMD_QUIT && i < 200 && ipc_peer_alive(); i++)
+#ifdef _WIN32
+            Sleep(10);
+#else
+            nanosleep(&(struct timespec){ 0, 10000000 }, NULL);
+#endif
         return 0;
     }
 
@@ -174,7 +183,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "curuk: already running (`curuk settings`, `curuk reload` or `curuk quit`)\n");
             return 1;
         }
-        LOG_WARN("IPC server could not start — CLI control disabled");
+        /* Without it nothing stops a second daemon, and `curuk quit` cannot reach this one. */
+        fprintf(stderr, "curuk: cannot start: the command socket is not available\n");
+        return 1;
     }
     atexit(cleanup);
     install_signal_handlers();
