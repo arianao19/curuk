@@ -353,12 +353,32 @@ buf_put(Buf *b, const char *s, size_t n)
 }
 
 static void
-buf_line(Buf *b, const char *key, const char *value, const char *nl)
+buf_line(Buf *b, const char *key, const char *value, const char *note, size_t note_len,
+         const char *nl)
 {
     buf_put(b, key, strlen(key));
     buf_put(b, " = ", 3);
     buf_put(b, value, strlen(value));
+    if (note_len) {
+        buf_put(b, " ", 1);
+        buf_put(b, note, note_len);
+    }
     buf_put(b, nl, strlen(nl));
+}
+
+/* The comment between v and end, without its line ending; empty if none. */
+static const char *
+trailing_comment(const char *v, const char *end, size_t *len)
+{
+    bool quoted = false;
+    while (end > v && (end[-1] == '\n' || end[-1] == '\r')) end--;
+    for (; v < end; v++) {
+        if (quoted && *v == '\\' && v + 1 < end) v++;
+        else if (*v == '"') quoted = !quoted;
+        else if (*v == '#' && !quoted) break;
+    }
+    *len = (size_t)(end - v);
+    return v;
 }
 
 /* Create each missing directory above path (0700 on Unix). */
@@ -490,8 +510,6 @@ config_set(const char *path, const char *section, const char *key, const char *v
             const char *k = eq;
             while (k && k > t && (k[-1] == ' ' || k[-1] == '\t')) k--;
             if (eq && (size_t)(k - t) == strlen(key) && memcmp(t, key, strlen(key)) == 0) {
-                buf_line(&out, key, value, nl);
-                done = true;
                 const char *v = eq + 1;
                 while (*v == ' ' || *v == '\t') v++;
                 const char *end = array_end(v); /* may be lines below */
@@ -499,6 +517,10 @@ config_set(const char *path, const char *section, const char *key, const char *v
                     eol = strchr(end, '\n');
                     len = eol ? (size_t)(eol - p) + 1 : strlen(p);
                 }
+                size_t note_len;
+                const char *note = trailing_comment(end ? end + 1 : v, p + len, &note_len);
+                buf_line(&out, key, value, note, note_len, nl);
+                done = true;
                 insert_at = out.n;
                 p += len;
                 continue;
@@ -516,7 +538,7 @@ config_set(const char *path, const char *section, const char *key, const char *v
     if (!done && seen_section) {
         Buf merged = {0};
         buf_put(&merged, out.p ? out.p : "", insert_at);
-        buf_line(&merged, key, value, nl);
+        buf_line(&merged, key, value, NULL, 0, nl);
         buf_put(&merged, out.p ? out.p + insert_at : "", out.n - insert_at);
         free(out.p);
         out = merged;
@@ -527,7 +549,7 @@ config_set(const char *path, const char *section, const char *key, const char *v
         buf_put(&out, section, strlen(section));
         buf_put(&out, "]", 1);
         buf_put(&out, nl, nl_len);
-        buf_line(&out, key, value, nl);
+        buf_line(&out, key, value, NULL, 0, nl);
     }
     free(in.p);
     if (out.bad) {
@@ -539,11 +561,15 @@ config_set(const char *path, const char *section, const char *key, const char *v
     int tn = snprintf(tmp, sizeof tmp, "%s.tmp", path);
     bool ok = tn > 0 && (size_t)tn < sizeof tmp && make_parent_dirs(path);
     if (ok) {
+#ifndef _WIN32
+        mode_t mask = umask(077); /* nobody else may open it before fchmod */
+#endif
         f = fopen(tmp, "wb");
         ok = f != NULL;
 #ifndef _WIN32
-        if (ok && had) /* may fail where modes do not exist (FAT); nothing to keep there */
-            (void)fchmod(fileno(f), old.st_mode & 0777);
+        umask(mask);
+        if (ok) /* may fail where modes do not exist (FAT); nothing to keep there */
+            (void)fchmod(fileno(f), had ? old.st_mode & 0777 : 0666 & ~mask);
 #endif
     }
     if (ok) {

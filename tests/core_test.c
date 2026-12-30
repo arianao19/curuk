@@ -344,7 +344,7 @@ test_config_write(void)
     assert(config_set(path, "keybindings", "open", "\"ctrl+shift+g\""));
     /* Unknown section is appended. */
     assert(config_set(path, "extra", "k", "2"));
-    assert_text(path, "# top comment\n[keybindings]\nopen = \"ctrl+shift+g\"\n\n"
+    assert_text(path, "# top comment\n[keybindings]\nopen = \"ctrl+shift+g\" # chord\n\n"
                       "# general\n[general]\nscroll_step = 9\nfuture_key = 1\ntray = false\n\n# tail\n"
                       "\n[extra]\nk = 2\n");
     assert(!exists(tmp));
@@ -376,6 +376,10 @@ test_config_write(void)
     assert(config_is_excluded_app(&g_cfg, "KeePassXC") && config_is_excluded_app(&g_cfg, "C#] App"));
     assert(config_set(path, "general", "excluded_apps", "[\"a\"]"));
     assert_text(path, "[general]\nexcluded_apps = [\"a\"]\ntray = false\n");
+    /* The note after a value stays; a # inside quotes is no note. */
+    write_text(path, "[general]\r\nexcluded_apps = [\"C#\"]\t# why \"x\"\r\ntray = true#on");
+    assert(config_set(path, "general", "excluded_apps", "[\"b\"]") && config_set(path, "general", "tray", "false"));
+    assert_text(path, "[general]\r\nexcluded_apps = [\"b\"] # why \"x\"\r\ntray = false #on\r\n");
     write_text(path, "[general]\nexcluded_apps = \"one\"\n");
     reset();
     assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 1);
@@ -418,10 +422,6 @@ test_config_write(void)
     FILE *f = fopen(path, "wb");
     assert(f && fwrite(nul, 1, sizeof nul - 1, f) == sizeof nul - 1 && fclose(f) == 0);
     assert(!config_set(path, "general", "tray", "false"));
-    f = fopen(path, "rb");
-    assert(f && fread(kept, 1, sizeof kept, f) == sizeof nul - 1 && fclose(f) == 0);
-    assert(memcmp(kept, nul, sizeof nul - 1) == 0);
-    remove(path);
     reset();
     assert(!config_load(&g_cfg, path));
 #ifndef _WIN32
@@ -430,6 +430,10 @@ test_config_write(void)
     /* Excluded apps may be missing now: no grid until a good file loads. */
     panel_open();
     assert(!panel_visible() && notifies == 1);
+    f = fopen(path, "rb");
+    assert(f && fread(kept, 1, sizeof kept, f) == sizeof nul - 1 && fclose(f) == 0);
+    assert(memcmp(kept, nul, sizeof nul - 1) == 0);
+    remove(path);
 
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);
@@ -560,7 +564,7 @@ test_settings_save(void)
     f.apps = "  Code \"Insiders\"  \r\n\r\nC:\\x.exe\n";
     f.tray = false;
     assert(settings_save(path, &was, &f, hotkey_ok) == SETTINGS_SAVED);
-    assert_text(path, "[general]\nscroll_step = 7\nnotify = true # keep\n"
+    assert_text(path, "[general]\nscroll_step = 7 # mine\nnotify = true # keep\n"
                       "excluded_apps = [\"Code \\\"Insiders\\\"\", \"C:\\\\x.exe\"]\ntray = false\n"
                       "\n[keybindings]\nopen = \"\"\n");
     Config now;
