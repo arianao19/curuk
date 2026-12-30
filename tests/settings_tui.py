@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 def resize(fd, rows, columns):
+    time.sleep(0.05)  # curses misses a resize that lands between redraw and read
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
 
@@ -43,6 +44,10 @@ def exercise(config, save):
         expect(terminal, b"Unsaved changes")
         os.write(terminal, b"1")
         expect(terminal, b"1")
+        os.write(terminal, b"\x03")
+        expect(terminal, b"Discard changes?")
+        os.write(terminal, b"n")
+        expect(terminal, b"Enter: done")  # back in the field, text kept
         resize(child, 4, 12)
         process.send_signal(signal.SIGWINCH)
         expect(terminal, b"Resize")

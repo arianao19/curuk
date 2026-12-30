@@ -5,6 +5,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #endif
 #include "config.h"
+#include "log.h"
 #include "shell.h"
 
 #include <errno.h>
@@ -172,6 +173,7 @@ static bool screen_start(void)
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
         return false;
     setlocale(LC_CTYPE, "");
+    setenv("ESCDELAY", "25", 0); /* curses waits 1 s after Esc by default */
     screen = newterm(NULL, stdout, stdin);
     if (!screen)
         return false;
@@ -179,6 +181,8 @@ static bool screen_start(void)
     raw();
     noecho();
     keypad(stdscr, TRUE);
+    setenv("CURUK_LOG", "none", 1); /* stderr would write over the form */
+    log_init();
     return true;
 }
 
@@ -452,19 +456,19 @@ static void edit_key(Form *f, int k)
         f->editing = false;
         return;
     }
-    if (k == '\r' || k == '\n') {
+    if (k == '\r' || k == '\n') { /* typing kept len below the field's size */
         if (f->list) {
             if (!len) {
                 f->message = "Enter an app name.";
                 return;
             }
-            strcpy(f->draft.excluded_apps[f->app], f->edit);
+            memcpy(f->draft.excluded_apps[f->app], f->edit, len + 1);
             if (f->app == f->draft.excluded_count)
                 ++f->draft.excluded_count;
         } else if (f->field == HOTKEY)
-            strcpy(f->draft.kb_open, f->edit);
+            memcpy(f->draft.kb_open, f->edit, len + 1);
         else
-            strcpy(f->step, f->edit);
+            memcpy(f->step, f->edit, len + 1);
         f->editing = false;
         return;
     }
@@ -530,11 +534,15 @@ int curuk_settings_tui(const char *path)
             break;
         if (k == RESIZE)
             continue;
-        if (width < 16 || height < 5) {
-            if (k == 3)
+        if (k == 3) {
+            if (f.confirm || (!f.editing && !dirty(&f)))
                 break;
+            f.help = false;
+            f.confirm = true; /* checked before f.editing, so N returns to the field */
             continue;
         }
+        if (width < 16 || height < 5)
+            continue;
         f.message = NULL;
         if (f.confirm) {
             if (k == 'y' || k == 'Y')
@@ -562,7 +570,7 @@ int curuk_settings_tui(const char *path)
             f.help = true;
         else if (f.list && (k == 27 || (enter && f.app == last)))
             f.list = false;
-        else if (k == 27 || k == 3 || (!f.list && enter && f.field == CANCEL)) {
+        else if (k == 27 || (!f.list && enter && f.field == CANCEL)) {
             if (!dirty(&f))
                 break;
             f.confirm = true;
@@ -574,7 +582,7 @@ int curuk_settings_tui(const char *path)
             const char *v = f.list
                                 ? (f.app < f.draft.excluded_count ? f.draft.excluded_apps[f.app] : "")
                                 : value(&f, f.field);
-            strcpy(f.edit, v);
+            snprintf(f.edit, sizeof f.edit, "%s", v);
             f.pos = (int)strlen(f.edit);
             f.input_length = 0;
             f.editing = true;
