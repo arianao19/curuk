@@ -42,6 +42,9 @@ expect_failure() {
     if sh "$root/install.sh"; then echo 'Unexpected success' >&2; exit 1; fi
     [ "$("$CURUK_INSTALL_DIR/curuk")" = curuk-linux-x86_64 ]
 }
+printf '#!/bin/sh\nexit 127\n' > "$FIXTURES/$asset"
+(cd "$FIXTURES" && shasum -a 256 "$asset") > "$FIXTURES/SHA256SUMS"
+expect_failure
 echo damaged >> "$FIXTURES/$asset"
 expect_failure
 rm "$FIXTURES/SHA256SUMS"

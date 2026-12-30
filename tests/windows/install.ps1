@@ -29,6 +29,12 @@ try {
             if ($actual -ne "$suffix/$name") { throw "Wrong payload for $name." }
         }
     }
+    # Upgrading must work while the old curuk.exe runs. ping.exe stands in for it.
+    Copy-Item "$env:SystemRoot/System32/ping.exe" (Join-Path $env:CURUK_INSTALL_DIR 'curuk.exe') -Force
+    $running = Start-Process (Join-Path $env:CURUK_INSTALL_DIR 'curuk.exe') '-n 60 127.0.0.1' -PassThru -WindowStyle Hidden
+    try { & $installer } finally { Stop-Process -Id $running.Id; $running.WaitForExit() }
+    & $installer
+    if (Get-ChildItem $env:CURUK_INSTALL_DIR -Filter '.curuk-install-*' -Force) { throw 'Old files were left behind.' }
     [IO.File]::AppendAllText($zip, 'damaged')
     $rejected = $false
     try { & $installer } catch { $rejected = $_.Exception.Message -like '*Checksum mismatch*' }

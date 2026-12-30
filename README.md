@@ -45,11 +45,19 @@ Install the latest release on macOS (Intel or Apple Silicon) or glibc Linux
 curl --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/arianao19/curuk/main/install.sh | sh
 ```
 
+To read the script before it runs:
+
+```sh
+curl --proto '=https' --proto-redir '=https' -fsSLO https://raw.githubusercontent.com/arianao19/curuk/main/install.sh
+less install.sh
+sh install.sh
+```
+
 The installer verifies the release checksum and installs `curuk` in
 `~/.local/bin`. Add that directory to your PATH, then run `curuk --version`.
 Set `CURUK_INSTALL_DIR` to an absolute path to choose another directory.
-Linux requires the runtime libraries for X11, Cairo, GTK 3, Wayland and
-xkbcommon.
+Linux requires glibc 2.34 or newer and the runtime libraries for X11, Cairo,
+GTK 3, Wayland and xkbcommon.
 
 ### Windows
 
@@ -64,7 +72,6 @@ and installs `curuk.exe` and `curukw.exe` in `%LOCALAPPDATA%\Programs\Curuk`.
 Run `& "$env:LOCALAPPDATA\Programs\Curuk\curuk.exe" --version` to check it.
 Set `CURUK_INSTALL_DIR` to choose another directory. If your Windows version
 lacks PowerShell 5.1 or `curl.exe`, download the ZIP from [Releases](https://github.com/arianao19/curuk/releases).
-
 
 For BSD and other targets, build from source below.
 

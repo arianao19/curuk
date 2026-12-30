@@ -63,7 +63,11 @@ try {
         throw
     }
     Write-Output "Installed curuk.exe and curukw.exe in $dest"
+    # Windows cannot delete a running .exe, so an earlier upgrade may have left one.
+    Get-ChildItem -LiteralPath $dest -Filter '.curuk-install-*' -Directory -Force |
+        Where-Object { $_.FullName -ne $stage } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 } finally {
-    if ($cleanup) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    if ($cleanup) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
     else { Write-Warning "Recovery files are in $stage" }
 }

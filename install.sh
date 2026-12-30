@@ -39,6 +39,10 @@ main() {
         fi
     )
     chmod 755 "$stage/$asset"
+    "$stage/$asset" --version || {
+        echo 'This binary does not run here. See HOWTO.md for source builds.' >&2
+        exit 1
+    }
     mv -f "$stage/$asset" "$dest/curuk"
     printf 'Installed %s/curuk\n' "$dest"
     case ":${PATH:-}:" in *":$dest:"*) ;; *) printf 'Add %s to PATH to run curuk by name.\n' "$dest" ;; esac
