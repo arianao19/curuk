@@ -216,6 +216,15 @@ static void cursor(int y, int x, bool show)
 static int read_key(void)
 {
     int key = getch();
+    if (key == 27) { /* Alt+key and unknown sequences start with Esc too: drop them whole */
+        bool more = false;
+        nodelay(stdscr, TRUE);
+        while (getch() != ERR)
+            more = true;
+        nodelay(stdscr, FALSE);
+        if (more)
+            return RESIZE;
+    }
     switch (key) {
     case KEY_UP:
         return UP;
@@ -339,7 +348,7 @@ static void draw(const Form *f)
 {
     screen_clear();
     if (width < 16 || height < 5) {
-        label(0, 0, "Resize terminal");
+        label(0, 0, f->confirm ? "^C: discard" : "Resize terminal");
         cursor(0, 0, false);
         return;
     }

@@ -27,6 +27,11 @@ def expect(fd, text):
     return output
 
 
+def settle(fd):
+    while select.select([fd], [], [], 0.2)[0]:
+        os.read(fd, 65536)
+
+
 def exercise(config, save):
     terminal, child = pty.openpty()
     resize(child, 24, 80)
@@ -48,13 +53,17 @@ def exercise(config, save):
         expect(terminal, b"Discard changes?")
         os.write(terminal, b"n")
         expect(terminal, b"Enter: done")  # back in the field, text kept
+        os.write(terminal, b"\x1bb\x1bb")  # Alt+B is not Esc
         resize(child, 4, 12)
         process.send_signal(signal.SIGWINCH)
         expect(terminal, b"Resize")
         resize(child, 8, 32)
         process.send_signal(signal.SIGWINCH)
         expect(terminal, b"Scroll step")
-        os.write(terminal, b"7\r\t\t\t\r\rExample\r\x1b")
+        os.write(terminal, b"7\r\t\t\t\r\rExample\r")
+        settle(terminal)
+        os.write(terminal, b"\x1b")
+        settle(terminal)  # a key in the same burst would make it an Alt chord
         if save:
             os.write(terminal, b"\t\r")
         else:

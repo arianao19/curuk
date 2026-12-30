@@ -120,7 +120,10 @@ int main(int argc, char **argv)
 #ifdef CURUK_WITH_TUI
         return curuk_settings_tui(config_path);
 #else
+    {
+        fputs("This build has no terminal editor; make CURUK_WITH_TUI=1 adds it.\n", stderr);
         return curuk_settings_text(config_path);
+    }
 #endif
     if (cmd_start >= 0 && cmd_start == argc - 1) {
         if (strcmp(argv[cmd_start], "settings") == 0)
