@@ -33,8 +33,12 @@ macos_mark_context(CurukScope *scope)
     if (!g_cfg.excluded_count)
         return true;
     pid_t pid = focused_pid();
-    NSRunningApplication *app =
-        pid ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
+    NSRunningApplication *app = nil;
+    if (pid)
+        app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    else if ([NSWorkspace instancesRespondToSelector:@selector(frontmostApplication)]) /* 10.7+ */
+        /* Apps without accessibility support, such as Alacritty, report no focus. */
+        app = [[NSWorkspace sharedWorkspace] performSelector:@selector(frontmostApplication)];
     scope->excluded = config_is_excluded_app(&g_cfg, app.localizedName.UTF8String) ||
         config_is_excluded_app(&g_cfg, app.bundleIdentifier.UTF8String);
     return true;
