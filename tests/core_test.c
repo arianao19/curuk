@@ -403,8 +403,25 @@ test_config_write(void)
     assert(lstat(path, &link) == 0 && S_ISLNK(link.st_mode));
     assert_text(target, "[general]\ntray = false\n");
     remove(path);
+    /* Permissions survive the rewrite, stricter or looser than the umask. */
+    static const mode_t modes[] = { 0600, 0664 };
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
+        assert(chmod(target, modes[i]) == 0 && config_set(target, "general", "tray", "true"));
+        assert(stat(target, &link) == 0 && (link.st_mode & 0777) == modes[i]);
+    }
     remove(target);
 #endif
+
+    /* A NUL (UTF-16, a damaged disk) would end the copy there: leave the file alone. */
+    static const char nul[] = "[general]\n# \0\nexcluded_apps = [\"a\"]\n";
+    char kept[sizeof nul];
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(nul, 1, sizeof nul - 1, f) == sizeof nul - 1 && fclose(f) == 0);
+    assert(!config_set(path, "general", "tray", "false"));
+    f = fopen(path, "rb");
+    assert(f && fread(kept, 1, sizeof kept, f) == sizeof nul - 1 && fclose(f) == 0);
+    assert(memcmp(kept, nul, sizeof nul - 1) == 0);
+    remove(path);
 
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);

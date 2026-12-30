@@ -395,6 +395,8 @@ config_set(const char *path, const char *section, const char *key, const char *v
     char real[PATH_MAX];
     if (realpath(path, real)) /* a symlinked config (dotfiles) stays a symlink */
         path = real;
+    struct stat old;
+    bool had = stat(path, &old) == 0;
 #endif
     Buf in = {0}, out = {0};
     FILE *f = fopen(path, "rb");
@@ -407,7 +409,9 @@ config_set(const char *path, const char *section, const char *key, const char *v
         } while (n == sizeof chunk);
         bool err = ferror(f) != 0;
         fclose(f);
-        if (err || in.bad || in.n > 256 * 1024) {
+        /* Text ends at a NUL below: a UTF-16 or damaged file would lose the rest. */
+        if (err || in.bad || in.n > 256 * 1024 || (in.p && memchr(in.p, 0, in.n))) {
+            LOG_ERR("cannot edit config %s: not a readable text file", path);
             free(in.p);
             return false;
         }
@@ -507,6 +511,10 @@ config_set(const char *path, const char *section, const char *key, const char *v
     if (ok) {
         f = fopen(tmp, "wb");
         ok = f != NULL;
+#ifndef _WIN32
+        if (ok && had) /* may fail where modes do not exist (FAT); nothing to keep there */
+            (void)fchmod(fileno(f), old.st_mode & 0777);
+#endif
     }
     if (ok) {
         ok = fwrite(out.p ? out.p : "", 1, out.n, f) == out.n && fflush(f) == 0;
