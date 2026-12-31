@@ -10,7 +10,8 @@ public class Probe : Form {
   protected override void WndProc(ref Message m) {
     if (m.Msg == 0x20A || m.Msg == 0x20E)
       Wheel.Add((m.Msg == 0x20A ? "v" : "h") + Math.Sign((short)(m.WParam.ToInt64() >> 16)) + ((m.WParam.ToInt64() & 4) != 0 ? " shift" : ""));
-    if (m.Msg == 0x201 || m.Msg == 0x204) Clicks.Add(m.Msg == 0x201 ? "left" : "right");
+    if (m.Msg == 0x201 || m.Msg == 0x203) Clicks.Add("left"); /* down, or the second of a double click */
+    if (m.Msg == 0x204 || m.Msg == 0x206) Clicks.Add("right");
     base.WndProc(ref m);
   }
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
