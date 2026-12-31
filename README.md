@@ -49,6 +49,7 @@ Use `gmake` on BSD. Other targets:
 | macOS app | `make macos-app`, then drag `build/macos/Curuk.app` to Applications |
 | Wayland | `make clean && make CURUK_WITH_WAYLAND=1` |
 | Linux tray and settings window | `make CURUK_WITH_GTK=1` |
+| Linux terminal settings (needs ncurses) | `make CURUK_WITH_TUI=1` |
 | Windows, from MinGW-w64 | `make TARGET_OS=Windows CC=x86_64-w64-mingw32-gcc` |
 
 macOS asks for Accessibility permission. The app is ad-hoc signed, so a rebuilt copy needs that permission again. [HOWTO.md](HOWTO.md) lists the packages for each system.
@@ -58,6 +59,7 @@ macOS asks for Accessibility permission. The app is ad-hoc signed, so a rebuilt 
 ```sh
 curuk             # start the daemon
 curuk panel       # open or close the grid
+curuk settings --tui  # edit curuk.toml in the terminal
 curuk settings    # hotkey, scroll step, excluded apps, start at login
 curuk scroll 0 -3
 curuk quit
