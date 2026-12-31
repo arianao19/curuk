@@ -20,6 +20,9 @@ wait_for() {
 coords() { xdotool getmouselocation --shell | awk -F= '/^[XY]=/{print $2}' | paste -sd, -; }
 stdbuf -oL xev -name 'Curuk review fixture' -geometry 300x220+100+80 -event mouse -event keyboard >"$runtime/mouse.log" 2>&1 &
 fixture=$!
+# Xvfb resets when its last client leaves and refuses whoever connects then, so
+# xdotool waits until xev is in.
+wait_for grep -q 'Outer window' "$runtime/mouse.log"
 wait_for xdotool search --name '^Curuk review fixture$' >/dev/null
 window=$(xdotool search --name '^Curuk review fixture$' | head -1)
 xprop -id "$window" -f _NET_WM_PID 32c -set _NET_WM_PID "$fixture" >/dev/null

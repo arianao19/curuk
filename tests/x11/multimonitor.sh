@@ -27,8 +27,11 @@ wait_for() {
   until "$@"; do attempt=$((attempt + 1)); test "$attempt" -lt 45; sleep 0.1; done
 }
 # Window 400x300 at (1500,200) on the right head; cursor on the left head.
-xev -name 'Curuk multimonitor fixture' -geometry 400x300+1500+200 -event mouse >"$runtime/mouse.log" 2>&1 &
+stdbuf -oL xev -name 'Curuk multimonitor fixture' -geometry 400x300+1500+200 -event mouse >"$runtime/mouse.log" 2>&1 &
 fixture=$!
+# Xvfb resets when its last client leaves and refuses whoever connects then, so
+# xdotool waits until xev is in.
+wait_for grep -q 'Outer window' "$runtime/mouse.log"
 wait_for xdotool search --name '^Curuk multimonitor fixture$' >/dev/null
 window=$(xdotool search --name '^Curuk multimonitor fixture$' | head -1)
 xprop -id "$window" -f _NET_WM_PID 32c -set _NET_WM_PID "$fixture" >/dev/null
