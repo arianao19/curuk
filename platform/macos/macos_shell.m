@@ -625,7 +625,7 @@ macos_settings_run(const char *config_path)
     CurukSettings *s = [[CurukSettings alloc] init];
     s->path = config_path;
     config_defaults(&s->cfg);
-    if (access(config_path, R_OK) == 0 && !config_load(&s->cfg, config_path))
+    if (config_exists(config_path) && !config_load(&s->cfg, config_path))
         LOG_WARN("config %s has errors; the window shows what could be read", config_path);
     [s build];
     [[NSDistributedNotificationCenter defaultCenter] addObserver:s

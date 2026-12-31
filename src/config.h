@@ -4,6 +4,7 @@
 #include "curuk.h"
 
 void config_defaults(Config *cfg);
+bool config_exists(const char *path);
 bool config_load(Config *cfg, const char *path);
 const char *config_default_path(void);
 bool config_is_excluded_app(const Config *cfg, const char *app_name);

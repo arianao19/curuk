@@ -20,6 +20,9 @@ wait_for() {
 coords() { xdotool getmouselocation --shell | awk -F= '/^[XY]=/{print $2}' | paste -sd, -; }
 stdbuf -oL xev -name 'Curuk review fixture' -geometry 300x220+100+80 -event mouse -event keyboard >"$runtime/mouse.log" 2>&1 &
 fixture=$!
+# Xvfb resets when its last client leaves and refuses whoever connects then, so
+# xdotool waits until xev is in.
+wait_for grep -q 'Outer window' "$runtime/mouse.log"
 wait_for xdotool search --name '^Curuk review fixture$' >/dev/null
 window=$(xdotool search --name '^Curuk review fixture$' | head -1)
 xprop -id "$window" -f _NET_WM_PID 32c -set _NET_WM_PID "$fixture" >/dev/null
@@ -31,9 +34,26 @@ sleep 0.3
 xdotool key a
 wait_for grep -q 'keysym 0x61, a' "$runtime/mouse.log"
 keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log")
+# Started twice at once, exactly one becomes the daemon.
 ./curuk >"$runtime/curuk.log" 2>&1 &
 pid=$!
-wait_for grep -q 'ready (Linux/X11)' "$runtime/curuk.log"
+./curuk >"$runtime/second.log" 2>&1 &
+second=$!
+wait_for grep -q 'ready (Linux/X11)' "$runtime/curuk.log" "$runtime/second.log"
+sleep 0.5
+if grep -q 'ready (Linux/X11)' "$runtime/second.log"; then
+  kill "$pid" 2>/dev/null || true
+  if grep -q 'ready (Linux/X11)' "$runtime/curuk.log"; then kill "$second"; echo 'two daemons are running' >&2; exit 1; fi
+  pid=$second
+  mv "$runtime/second.log" "$runtime/curuk.log"
+else
+  kill "$second" 2>/dev/null || true # its settings window in a GTK build
+fi
+# Without a command socket nothing could stop or even see the daemon: refuse.
+if XDG_RUNTIME_DIR="$runtime/missing" timeout 3 ./curuk 2>/dev/null; then status=0; else status=$?; fi
+if [ "$status" != 1 ]; then echo "no socket: exit $status, want 1" >&2; exit 1; fi
+# A typo is reported, not sent.
+if ./curuk lefft_click 2>/dev/null || ./curuk --bogus panel 2>/dev/null; then echo 'bad command accepted' >&2; exit 1; fi
 # With the daemon running and idle, typing still reaches the focused fixture.
 keys_before=$(grep -c 'keysym 0x61, a' "$runtime/mouse.log" || true)
 xdotool windowfocus --sync "$window"

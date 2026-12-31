@@ -21,8 +21,10 @@
 typedef struct Output Output;
 struct Output {
     struct wl_output *wl;
+    uint32_t global; /* registry name, to match global_remove */
     int32_t x, y, w, h;
     int32_t mode_w, mode_h, transform, scale;
+    int32_t refresh; /* mHz, 0 if unknown */
     /* xdg-output logical geometry; wl_output mode/scale is wrong at fractional
        scales (Mutter/KWin report ceil(scale)). */
     struct zxdg_output_v1 *xdg;
@@ -110,6 +112,7 @@ extern Point g_cursor;
 
 int create_shm_file(size_t size);
 void overlay_destroy(void);
+void output_destroy(Output *o);
 void buffer_free(ShmBuffer *b);
 void wayland_cleanup(void);
 

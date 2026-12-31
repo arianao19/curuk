@@ -34,16 +34,10 @@ curuk_reload(void)
 {
     Config next;
     config_defaults(&next);
-    if (g_config_path) {
-        FILE *f = fopen(g_config_path, "r");
-        if (f) {
-            fclose(f);
-            if (!config_load(&next, g_config_path)) {
-                curuk_notify("Curuk settings not applied",
-                             "The config file has errors; the current settings stay active.");
-                return false;
-            }
-        }
+    if (g_config_path && config_exists(g_config_path) && !config_load(&next, g_config_path)) {
+        curuk_notify("Curuk settings not applied",
+                     "The config file has errors or cannot be read; the current settings stay active.");
+        return false;
     }
     char body[160] = "";
     if (strcmp(next.kb_open, g_cfg.kb_open) != 0 && g_ops && g_ops->rebind &&

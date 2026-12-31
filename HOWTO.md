@@ -94,7 +94,7 @@ Default config locations:
 
 Options: `[keybindings] open` (default `"alt+;"`), `[general] scroll_step` (1-64, default 3), `[general] excluded_apps`, `[general] tray` and `[general] notify` (`true`/`false`, default `true`). `open` is one key after any of `ctrl`, `alt` (`option`), `shift` and `super` (`cmd`, `win`); an unknown name is refused. The key is a character, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace` or an arrow (`up`, `down`, `left`, `right`); X11 also takes keysym names such as `Print`. Old keybinding, saved-action and marks settings are ignored.
 
-Edit the file by hand or with `curuk settings`, then `curuk reload` (the settings window does it on Save). A config with errors is not applied; a hotkey that another app holds keeps the old one. Both raise a notification when `notify = true`. Start at login is a settings checkbox: LaunchAgent on macOS, `HKCU\...\Run` on Windows, `~/.config/autostart` on Linux/BSD.
+Edit the file by hand or with `curuk settings`, then `curuk reload` (the settings window does it on Save). A config with errors is not applied, and at start it keeps the grid closed until it is fixed, because `excluded_apps` may be incomplete; a hotkey that another app holds keeps the old one. Each raises a notification when `notify = true`. Start at login is a settings checkbox: LaunchAgent on macOS, `HKCU\...\Run` on Windows, `~/.config/autostart` on Linux/BSD.
 
 `open` left unset keeps the default `alt+;`. `open = ""` explicitly disables the daemon-owned global hotkey on macOS, Windows, X11 and Wayland; the daemon and `curuk panel` keep working, and no alternate chord is selected for you.
 
@@ -151,7 +151,7 @@ curuk scroll 0 -3
 curuk quit
 ```
 
-Scroll directions are logical: `dx > 0` is right, `dy > 0` is down on every backend. On Unix the socket is `$XDG_RUNTIME_DIR/curuk.sock` (absolute only); without it, macOS uses the per-user temp dir (`getconf DARWIN_USER_TEMP_DIR`) and other systems `/tmp/curuk-<uid>.sock`. It is created owner-only (0600). On Windows use `curuk.exe <command>`.
+Scroll directions are logical: `dx > 0` is right, `dy > 0` is down on every backend. On Unix the socket is `$XDG_RUNTIME_DIR/curuk.sock` (absolute only); without it, macOS uses the per-user temp dir (`getconf DARWIN_USER_TEMP_DIR`) and other systems `/tmp/curuk-<uid>/curuk.sock`, in a directory only you can access (0700). It is created owner-only (0600). On Windows use `curuk.exe <command>`.
 
 ## 9. Validation and Quality Gates
 
@@ -203,3 +203,19 @@ CURUK_LOG=debug curuk
 ```
 
 Levels: `debug`, `info`, `warn`, `error`, `none`.
+
+## Publishing release binaries
+
+After updating `VERSION` in the Makefile, push the matching stable version tag
+(for example, `v0.3.0` for `VERSION = 0.3.0`). CI tests the tagged source before
+publishing the following assets to the corresponding GitHub Release:
+
+- `curuk-linux-x86_64` and `curuk-linux-aarch64` (glibc, X11, Wayland, GTK 3)
+- `curuk-macos-universal` (Intel and Apple Silicon)
+- `curuk-macos-app.zip` (`Curuk.app` for Applications, ad-hoc signed: allow the first
+  start in System Settings > Privacy & Security)
+- `curuk-windows-{i686,x86_64,aarch64}.zip` (console and windowed executables)
+- `SHA256SUMS` for all seven downloads
+
+Unix downloads are raw executable files. Set the executable bit after a manual
+download. BSD users can build from source using the instructions above.

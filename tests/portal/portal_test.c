@@ -189,11 +189,26 @@ main(void)
             check(log_count("NotifyPointerMotionAbsolute ") - before <= 3, "stale moves are not sent");
             check(log_count(" 559.5 300.5") == 1, "the last move arrives"); /* (1199 * 2 - 1279) / 2 */
         }
+        if (strcmp(mode, "success") == 0) {
+            /* A second monitor ends the session; once it is gone a new one starts. */
+            Output second = { .x = 1280, .w = 1280, .h = 800, .configured = true };
+            g_test_output.next = &second;
+            pump(p, 50);
+            check(!portal_ready(p) && !portal_start(p), "two outputs refused");
+            pump(p, 50);
+            check(log_count("Session.Close ") == 1, "the refused session stops sharing");
+            g_test_output.next = NULL;
+            check(!portal_ready(p), "the old session stays closed");
+            check(portal_start(p) && portal_ready(p), "a new session starts");
+            pump(p, 100);
+            check(portal_ready(p) && portal_move(p, 100, 50), "input works again");
+        }
         if (strcmp(mode, "revoke") == 0) {
             check(trigger_revoke(), "revoke trigger sent");
             check(pump_for_revoked(p, 2000), "revocation observed");
             check(!portal_ready(p), "not ready after revocation");
             check(portal_move(p, 100, 50) == false, "input refused after revocation");
+            check(portal_start(p) && portal_ready(p), "a new session starts after revocation");
         }
     } else {
         check(!portal_ready(p), "not ready after deny");

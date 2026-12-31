@@ -16,6 +16,7 @@
 #include "shell.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static void macos_mouse_move(double x, double y);
 static void macos_mouse_position(Point *p);
@@ -37,6 +38,7 @@ static void macos_overlay_show(Rect screen);
 static void macos_overlay_hide(void);
 static bool macos_rebind(const char *keys);
 static bool setup_event_tap(void);
+static void rest_event_tap(void);
 
 static const struct platform_ops macos_ops = {
     .mouse_move              = macos_mouse_move,
@@ -46,6 +48,7 @@ static const struct platform_ops macos_ops = {
     .mouse_scroll            = macos_mouse_scroll,
     .mouse_drag              = macos_mouse_drag,
     .panel_acquire           = macos_panel_acquire,
+    .panel_release           = rest_event_tap,
     .panel_show              = macos_overlay_show,
     .key_label               = macos_key_label,
     .panel_hide              = macos_overlay_hide,
@@ -242,29 +245,6 @@ macos_overlay_hide(void)
     });
 }
 
-static void
-macos_screen_bounds(Point at, Rect *r)
-{
-    NSScreen *primary = [[NSScreen screens] objectAtIndex:0];
-    NSPoint pt = NSMakePoint(at.x, NSMaxY(primary.frame) - at.y);
-    NSScreen *screen = primary;
-    double best = -1;
-    for (NSScreen *candidate in [NSScreen screens]) {
-        NSRect c = candidate.frame;
-        double dx = pt.x < NSMinX(c) ? NSMinX(c) - pt.x : pt.x > NSMaxX(c) ? pt.x - NSMaxX(c) : 0;
-        double dy = pt.y < NSMinY(c) ? NSMinY(c) - pt.y : pt.y > NSMaxY(c) ? pt.y - NSMaxY(c) : 0;
-        if (best < 0 || dx * dx + dy * dy < best) {
-            best = dx * dx + dy * dy;
-            screen = candidate;
-        }
-    }
-    NSRect f = screen.frame;
-    r->x = f.origin.x;
-    r->y = NSMaxY(primary.frame) - NSMaxY(f);
-    r->w = f.size.width;
-    r->h = f.size.height;
-}
-
 static int
 macos_screens(Rect *out, int max)
 {
@@ -277,6 +257,14 @@ macos_screens(Rect *out, int max)
         out[n++] = (Rect){ f.origin.x, screen_top(f), f.size.width, f.size.height };
     }
     return n;
+}
+
+static void
+macos_screen_bounds(Point at, Rect *r)
+{
+    Rect all[CURUK_SCREENS_MAX];
+    int n = macos_screens(all, CURUK_SCREENS_MAX);
+    *r = n > 0 ? nearest_screen(all, n, at) : (Rect){ 0, 0, 0, 0 };
 }
 
 static CGMouseButton cg_button(MouseBtn btn)
@@ -463,7 +451,10 @@ macos_panel_animate(bool on)
     g_glide = nil;
     if (!on)
         return;
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    CGDirectDisplayID display = CGMainDisplayID();
+    uint32_t found = 0;
+    CGGetDisplaysWithPoint(CGPointMake(g_panel_screen.x, g_panel_screen.y), 1, &display, &found);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
     double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0; /* 0 on some built-in panels */
     CGDisplayModeRelease(mode);
     CurukGlide *target = [[CurukGlide alloc] init];
@@ -574,6 +565,7 @@ key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void
             *swallowed = false;
         if (ours && type == kCGEventKeyUp)
             panel_key_up(panel_key_for(code, event));
+        rest_event_tap();
         return ours ? NULL : event;
     }
 
@@ -588,18 +580,37 @@ key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void
     return NULL;
 }
 
+static void
+drop_event_tap(void)
+{
+    if (!g_event_tap)
+        return;
+    CGEventTapEnable(g_event_tap, false);
+    CFMachPortInvalidate(g_event_tap);
+    CFRelease(g_event_tap);
+    g_event_tap = NULL;
+}
+
+/* Every keystroke on the system waits for the tap to answer, so it exists only
+   while the grid is open or the release of a key it took is still to come.
+   Deferred: this also runs inside the tap's own callback. */
+static void
+rest_event_tap(void)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_mode != MODE_PANEL && !memchr(g_swallowed, true, sizeof g_swallowed))
+            drop_event_tap();
+    });
+}
+
 /* True when a working tap exists. One that macOS disabled, as when the
    permission is withdrawn, is replaced. */
 static bool
 setup_event_tap(void)
 {
-    if (g_event_tap) {
-        if (CGEventTapIsEnabled(g_event_tap))
-            return true;
-        CFMachPortInvalidate(g_event_tap);
-        CFRelease(g_event_tap);
-        g_event_tap = NULL;
-    }
+    if (g_event_tap && CGEventTapIsEnabled(g_event_tap))
+        return true;
+    drop_event_tap();
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
         CGEventMaskBit(kCGEventFlagsChanged);
     g_event_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
@@ -608,9 +619,7 @@ setup_event_tap(void)
         return false;
     CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, g_event_tap, 0);
     if (!src) {
-        CFMachPortInvalidate(g_event_tap);
-        CFRelease(g_event_tap);
-        g_event_tap = NULL;
+        drop_event_tap();
         return false;
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
@@ -624,12 +633,7 @@ macos_cleanup(void)
 {
     macos_hotkey_unregister_all_impl();
     overlay_destroy();
-    if (g_event_tap) {
-        CGEventTapEnable(g_event_tap, false);
-        CFMachPortInvalidate(g_event_tap);
-        CFRelease(g_event_tap);
-        g_event_tap = NULL;
-    }
+    drop_event_tap();
     if (g_ipc_src) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), g_ipc_src, kCFRunLoopDefaultMode);
         CFRelease(g_ipc_src);
@@ -681,6 +685,7 @@ platform_install(bool install, const char *config_path)
     if (!setup_event_tap())
         return;
     [timer invalidate];
+    rest_event_tap();
     macos_shell_input_ready();
     LOG_INFO("Accessibility granted; grid keys active");
 }
@@ -708,7 +713,8 @@ platform_init(int argc, char **argv)
     } else {
         hotkey_ok = true;
     }
-    bool input_ready = setup_event_tap();
+    bool input_ready = setup_event_tap(); /* only to learn if it is allowed */
+    rest_event_tap();
     if (!input_ready) {
         LOG_WARN("event tap unavailable (grant Accessibility permission) — grid keys start "
                  "working as soon as it is granted");

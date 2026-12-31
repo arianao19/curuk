@@ -40,6 +40,7 @@ const char *settings_message(SettingsResult r);
 /* Excluded apps as the one-per-line text a form shows. */
 void settings_apps_text(const Config *cfg, char *out, size_t size);
 
+int curuk_settings_tui(const char *config_path);
 /* `curuk settings` without a GUI: say where the file is and how to apply it. */
 int curuk_settings_text(const char *config_path);
 

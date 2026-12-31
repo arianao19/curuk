@@ -29,7 +29,10 @@ int main(int c, char **v) {
 C
 ${CC:-cc} -o "$runtime/hold" "$runtime/hold.c" ${X11_FLAGS:-} -lX11
 
-xev -geometry 300x200+0+0 -event keyboard >>"$runtime/keys" 2>&1 & window=$!
+stdbuf -oL xev -geometry 300x200+0+0 -event keyboard >>"$runtime/keys" 2>&1 & window=$!
+# Xvfb resets when its last client leaves and refuses whoever connects then, so
+# xdotool waits until xev is in.
+wait_for grep -q 'Outer window' "$runtime/keys"
 wait_for xdotool search --name '^Event Tester$' >/dev/null
 xdotool windowfocus "$(xdotool search --name '^Event Tester$' | head -1)"; sleep 0.2
 

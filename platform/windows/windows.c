@@ -60,6 +60,13 @@ static void mouse_move(double x, double y)
     SetCursorPos(bounded_long(x), bounded_long(y));
 }
 
+/* SendInput presses physical buttons; Windows swaps them for left-handed users. */
+static MouseBtn physical(MouseBtn btn)
+{
+    if (btn == MOUSE_MIDDLE || !GetSystemMetrics(SM_SWAPBUTTON)) return btn;
+    return btn == MOUSE_LEFT ? MOUSE_RIGHT : MOUSE_LEFT;
+}
+
 static void mouse_clicks(MouseBtn btn, double x, double y, UINT count)
 {
     static const DWORD flags[][2] = {
@@ -68,6 +75,7 @@ static void mouse_clicks(MouseBtn btn, double x, double y, UINT count)
         [MOUSE_MIDDLE] = { MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP },
     };
     INPUT events[4] = {0};
+    btn = physical(btn);
     if (!SetCursorPos(bounded_long(x), bounded_long(y))) return;
     for (UINT i = 0; i < count * 2; i++) {
         events[i].type = INPUT_MOUSE;
@@ -92,13 +100,14 @@ static bool mouse_drag(double x0, double y0, double x1, double y1)
     int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     INPUT events[3] = {0};
+    bool right = physical(MOUSE_LEFT) == MOUSE_RIGHT;
     if (width <= 0 || height <= 0) return false;
     if (!SetCursorPos(bounded_long(x0), bounded_long(y0))) return false;
-    events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    events[0].mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
     events[1].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     events[1].mi.dx = absolute(x1, left, width);
     events[1].mi.dy = absolute(y1, top, height);
-    events[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    events[2].mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
     for (int i = 0; i < 3; i++) events[i].type = INPUT_MOUSE;
     UINT sent = SendInput(3, events, sizeof *events);
     if (sent == 1 || sent == 2) SendInput(1, &events[2], sizeof *events); /* never leave it held */

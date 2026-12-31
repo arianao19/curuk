@@ -344,7 +344,7 @@ test_config_write(void)
     assert(config_set(path, "keybindings", "open", "\"ctrl+shift+g\""));
     /* Unknown section is appended. */
     assert(config_set(path, "extra", "k", "2"));
-    assert_text(path, "# top comment\n[keybindings]\nopen = \"ctrl+shift+g\"\n\n"
+    assert_text(path, "# top comment\n[keybindings]\nopen = \"ctrl+shift+g\" # chord\n\n"
                       "# general\n[general]\nscroll_step = 9\nfuture_key = 1\ntray = false\n\n# tail\n"
                       "\n[extra]\nk = 2\n");
     assert(!exists(tmp));
@@ -376,6 +376,10 @@ test_config_write(void)
     assert(config_is_excluded_app(&g_cfg, "KeePassXC") && config_is_excluded_app(&g_cfg, "C#] App"));
     assert(config_set(path, "general", "excluded_apps", "[\"a\"]"));
     assert_text(path, "[general]\nexcluded_apps = [\"a\"]\ntray = false\n");
+    /* The note after a value stays; a # inside quotes is no note. */
+    write_text(path, "[general]\r\nexcluded_apps = [\"C#\"]\t# why \"x\"\r\ntray = true#on");
+    assert(config_set(path, "general", "excluded_apps", "[\"b\"]") && config_set(path, "general", "tray", "false"));
+    assert_text(path, "[general]\r\nexcluded_apps = [\"b\"] # why \"x\"\r\ntray = false #on\r\n");
     write_text(path, "[general]\nexcluded_apps = \"one\"\n");
     reset();
     assert(config_load(&g_cfg, path) && g_cfg.excluded_count == 1);
@@ -403,8 +407,33 @@ test_config_write(void)
     assert(lstat(path, &link) == 0 && S_ISLNK(link.st_mode));
     assert_text(target, "[general]\ntray = false\n");
     remove(path);
+    /* Permissions survive the rewrite, stricter or looser than the umask. */
+    static const mode_t modes[] = { 0600, 0664 };
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
+        assert(chmod(target, modes[i]) == 0 && config_set(target, "general", "tray", "true"));
+        assert(stat(target, &link) == 0 && (link.st_mode & 0777) == modes[i]);
+    }
     remove(target);
 #endif
+
+    /* A NUL (UTF-16, a damaged disk) would end the copy there: leave the file alone. */
+    static const char nul[] = "[general]\n# \0\nexcluded_apps = [\"a\"]\n";
+    char kept[sizeof nul];
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(nul, 1, sizeof nul - 1, f) == sizeof nul - 1 && fclose(f) == 0);
+    assert(!config_set(path, "general", "tray", "false"));
+    reset();
+    assert(!config_load(&g_cfg, path));
+#ifndef _WIN32
+    assert(!config_load(&g_cfg, dir)); /* opens, but cannot be read */
+#endif
+    /* Excluded apps may be missing now: no grid until a good file loads. */
+    panel_open();
+    assert(!panel_visible() && notifies == 1);
+    f = fopen(path, "rb");
+    assert(f && fread(kept, 1, sizeof kept, f) == sizeof nul - 1 && fclose(f) == 0);
+    assert(memcmp(kept, nul, sizeof nul - 1) == 0);
+    remove(path);
 
     /* Missing file and directories are created; strict bools. */
     snprintf(sub, sizeof sub, "%s/a/b/curuk.toml", dir);
@@ -469,6 +498,13 @@ test_reload(void)
     write_text(path, "[general\nscroll_step = 7\n");
     int before = g_cfg.scroll_step;
     assert(!curuk_reload() && g_cfg.scroll_step == before);
+#ifndef _WIN32
+    /* Unreadable is not missing: excluded_apps must survive. A symlink to itself
+       cannot be opened, not even by root. */
+    remove(path);
+    assert(symlink("curuk.toml", path) == 0);
+    assert(!curuk_reload() && g_cfg.scroll_step == before);
+#endif
 
     /* --no-tray wins over the config. */
     g_no_tray = true;
@@ -528,7 +564,7 @@ test_settings_save(void)
     f.apps = "  Code \"Insiders\"  \r\n\r\nC:\\x.exe\n";
     f.tray = false;
     assert(settings_save(path, &was, &f, hotkey_ok) == SETTINGS_SAVED);
-    assert_text(path, "[general]\nscroll_step = 7\nnotify = true # keep\n"
+    assert_text(path, "[general]\nscroll_step = 7 # mine\nnotify = true # keep\n"
                       "excluded_apps = [\"Code \\\"Insiders\\\"\", \"C:\\\\x.exe\"]\ntray = false\n"
                       "\n[keybindings]\nopen = \"\"\n");
     Config now;
@@ -678,6 +714,32 @@ test_ipc_slow_client(void)
     ipc_server_stop();
 }
 
+#ifndef __APPLE__
+/* Without XDG_RUNTIME_DIR the socket sits in a private directory, or nowhere. */
+static void
+test_ipc_private_dir(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        unsetenv("XDG_RUNTIME_DIR");
+        char dir[64];
+        struct stat st;
+        snprintf(dir, sizeof dir, "/tmp/curuk-%u", (unsigned)getuid());
+        bool made = mkdir(dir, 0755) == 0 && chmod(dir, 0755) == 0;
+        assert(!made || !ipc_endpoint()[0]); /* open to others: refused */
+        if (made) assert(rmdir(dir) == 0);
+        const char *path = ipc_endpoint();
+        assert(strncmp(path, dir, strlen(dir)) == 0 && strcmp(path + strlen(dir), "/curuk.sock") == 0);
+        assert(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+        if (made) assert(rmdir(dir) == 0);
+        _exit(0);
+    }
+    int status = 1;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+}
+#endif
+
 /* A server that never started owns nothing at its path. */
 static void
 test_ipc_stop_keeps_foreign_file(void)
@@ -775,6 +837,23 @@ test_ipc_liveness(void)
 #ifndef _WIN32
     assert(rmdir(runtime) == 0);
 #endif
+}
+
+/* Mixed sizes, one left of the origin, a gap below the small one. */
+static void
+test_nearest_screen(void)
+{
+    static const Rect all[] = {
+        { 0, 0, 2560, 1440 }, { 2560, 360, 1920, 1080 }, { -1080, -200, 1080, 1920 },
+    };
+    static const struct { double x, y; int want; } at[] = {
+        { 0, 0, 0 }, { 2559.9, 700, 0 }, { 2560, 700, 1 }, { -0.5, 100, 2 }, { -1080, -200, 2 },
+        { 3000, 0, 1 }, { 1200, 2000, 0 }, { 9999, 9999, 1 },
+    };
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        Rect got = nearest_screen(all, 3, (Point){ at[i].x, at[i].y });
+        assert(got.x == all[at[i].want].x && got.w == all[at[i].want].w);
+    }
 }
 
 static void
@@ -1905,6 +1984,9 @@ main(void)
 #ifndef _WIN32
     /* ipc_endpoint() caches its first answer: pin it to a private dir before
        any test asks, so no test can reach a real daemon's socket. */
+#ifndef __APPLE__
+    test_ipc_private_dir();
+#endif
     static char runtime[] = "/tmp/curuk-core-run-XXXXXX";
     assert(mkdtemp(runtime) != NULL);
     assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
@@ -1924,6 +2006,7 @@ main(void)
     test_ipc_stop_keeps_foreign_file();
     test_ipc_start_race();
 #endif
+    test_nearest_screen();
     test_labels();
     test_two_step_and_case();
     test_partition();

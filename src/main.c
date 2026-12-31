@@ -5,6 +5,7 @@
 #include "curuk.h"
 #include "config.h"
 #include "ipc.h"
+#include "ipc_parse.h"
 #include "log.h"
 #include "panel.h"
 #include "shell.h"
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -79,6 +81,7 @@ static void usage(FILE *out)
         "  left_click | right_click | middle_click | double_click\n"
         "  scroll <dx> <dy>      scroll at the pointer\n"
         "  reload                re-read the config file\n"
+        "  settings --tui        edit settings in the terminal\n"
         "  settings              open the settings window\n"
         "  install | uninstall   add or remove Curuk in the app launcher\n"
         "  quit                  stop the daemon\n");
@@ -110,10 +113,26 @@ int main(int argc, char **argv)
             cmd_start = i;
             break;
         }
+        /* Finder up to macOS 10.8 passes -psn_<number>. */
+        if (strncmp(argv[i], "-psn_", 5) != 0) {
+            fprintf(stderr, "curuk: unknown option or missing value: %s\n", argv[i]);
+            usage(stderr);
+            return 1;
+        }
     }
     if (!config_path || !config_path[0])
         config_path = config_default_path();
     g_config_path = config_path;
+    if (cmd_start == argc - 2 && cmd_start >= 0 &&
+        strcmp(argv[cmd_start], "settings") == 0 && strcmp(argv[cmd_start + 1], "--tui") == 0)
+#ifdef CURUK_WITH_TUI
+        return curuk_settings_tui(config_path);
+#else
+    {
+        fputs("This build has no terminal editor; make CURUK_WITH_TUI=1 adds it.\n", stderr);
+        return curuk_settings_text(config_path);
+    }
+#endif
     if (cmd_start >= 0 && cmd_start == argc - 1) {
         if (strcmp(argv[cmd_start], "settings") == 0)
             return platform_settings(config_path);
@@ -135,17 +154,29 @@ int main(int argc, char **argv)
                 used += (size_t)n;
             }
         }
+        IpcCmd parsed = {0};
+        if (!ipc_parse_command(cmd, &parsed)) {
+            fprintf(stderr, "curuk: unknown command: %s (see curuk --help)\n", cmd);
+            return 1;
+        }
         if (!ipc_send_command(cmd)) {
             fprintf(stderr, "curuk: could not send command via %s\n", ipc_endpoint());
             return 1;
         }
+        /* `curuk quit; curuk` must not meet the old daemon on its way out. */
+        for (int i = 0; parsed.type == IPC_CMD_QUIT && i < 200 && ipc_peer_alive(); i++)
+#ifdef _WIN32
+            Sleep(10);
+#else
+            nanosleep(&(struct timespec){ 0, 10000000 }, NULL);
+#endif
         return 0;
     }
 
     config_defaults(&g_cfg);
-    if (config_path && access(config_path, R_OK) == 0) {
+    if (config_path && config_exists(config_path)) {
         if (!config_load(&g_cfg, config_path))
-            LOG_WARN("config errors in %s — using defaults for broken keys", config_path);
+            LOG_WARN("config errors in %s — the grid stays closed until they are fixed", config_path);
         else
             LOG_INFO("loaded config from %s", config_path);
     } else {
@@ -153,16 +184,20 @@ int main(int argc, char **argv)
     }
     if (!g_cfg.kb_open[0])
         LOG_INFO("keybindings.open is empty — daemon hotkey disabled; use `curuk panel`");
-    if (ipc_peer_alive()) {
-        /* Started again from a launcher (no terminal): show the settings. */
-        if (!stderr_is_terminal())
-            return platform_settings(config_path);
-        fprintf(stderr, "curuk: already running (`curuk settings`, `curuk reload` or `curuk quit`)\n");
+    panel_init();
+    /* Starting the server is the one atomic test for another daemon. */
+    if (!ipc_server_start()) {
+        if (ipc_peer_alive()) {
+            /* Started again from a launcher (no terminal): show the settings. */
+            if (!stderr_is_terminal())
+                return platform_settings(config_path);
+            fprintf(stderr, "curuk: already running (`curuk settings`, `curuk reload` or `curuk quit`)\n");
+            return 1;
+        }
+        /* Without it nothing stops a second daemon, and `curuk quit` cannot reach this one. */
+        fprintf(stderr, "curuk: cannot start: the command socket is not available\n");
         return 1;
     }
-    panel_init();
-    if (!ipc_server_start())
-        LOG_WARN("IPC server could not start — CLI control disabled");
     atexit(cleanup);
     install_signal_handlers();
     platform_init(argc, argv);

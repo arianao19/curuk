@@ -105,9 +105,34 @@ parse_bool_strict(const char *s, bool *out)
     return true;
 }
 
+/* False only when there is no file: one that cannot be read must not pass for
+   missing, or its excluded_apps would silently stop applying. */
+bool
+config_exists(const char *path)
+{
+    return access(path, F_OK) == 0 || errno != ENOENT;
+}
+
+/* fgets(), but a NUL is reported: it would hide the rest of its line, and all of
+   a UTF-16 file. */
+static bool
+read_line(char *line, size_t size, FILE *f, bool *nul)
+{
+    size_t n = 0;
+    int c;
+    while (n < size - 1 && (c = getc(f)) != EOF) {
+        *nul = *nul || c == 0;
+        line[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    line[n] = '\0';
+    return n > 0;
+}
+
 bool
 config_load(Config *cfg, const char *path)
 {
+    cfg->broken = true;
     FILE *f = fopen(path, "r");
     if (!f) {
         LOG_ERR("cannot open config %s: %s", path, strerror(errno));
@@ -116,11 +141,11 @@ config_load(Config *cfg, const char *path)
     char line[512];
     char section[64] = "";
     int lineno = 0;
-    bool ok = true;
+    bool ok = true, nul = false;
     char kb_open[KEY_MAX];
     memcpy(kb_open, cfg->kb_open, sizeof kb_open);
 
-    while (fgets(line, sizeof line, f)) {
+    while (read_line(line, sizeof line, f, &nul)) {
         lineno++;
         size_t len = strlen(line);
         if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
@@ -198,7 +223,7 @@ config_load(Config *cfg, const char *path)
                 while (*q == ',' || isspace((unsigned char)*q)) q++;
                 if (*q == ']') break;
                 if (!*q || *q == '#') {
-                    good = fgets(line, sizeof line, f) != NULL;
+                    good = read_line(line, sizeof line, f, &nul);
                     lineno++;
                     q = line;
                     continue;
@@ -224,8 +249,13 @@ config_load(Config *cfg, const char *path)
                      path, lineno, key);
         }
     }
+    if (nul || ferror(f)) {
+        LOG_ERR("config %s is not a readable text file (UTF-8)", path);
+        ok = false;
+    }
     fclose(f);
     memcpy(cfg->kb_open, kb_open, sizeof cfg->kb_open);
+    cfg->broken = !ok;
     return ok;
 }
 
@@ -323,12 +353,32 @@ buf_put(Buf *b, const char *s, size_t n)
 }
 
 static void
-buf_line(Buf *b, const char *key, const char *value, const char *nl)
+buf_line(Buf *b, const char *key, const char *value, const char *note, size_t note_len,
+         const char *nl)
 {
     buf_put(b, key, strlen(key));
     buf_put(b, " = ", 3);
     buf_put(b, value, strlen(value));
+    if (note_len) {
+        buf_put(b, " ", 1);
+        buf_put(b, note, note_len);
+    }
     buf_put(b, nl, strlen(nl));
+}
+
+/* The comment between v and end, without its line ending; empty if none. */
+static const char *
+trailing_comment(const char *v, const char *end, size_t *len)
+{
+    bool quoted = false;
+    while (end > v && (end[-1] == '\n' || end[-1] == '\r')) end--;
+    for (; v < end; v++) {
+        if (quoted && *v == '\\' && v + 1 < end) v++;
+        else if (*v == '"') quoted = !quoted;
+        else if (*v == '#' && !quoted) break;
+    }
+    *len = (size_t)(end - v);
+    return v;
 }
 
 /* Create each missing directory above path (0700 on Unix). */
@@ -395,6 +445,8 @@ config_set(const char *path, const char *section, const char *key, const char *v
     char real[PATH_MAX];
     if (realpath(path, real)) /* a symlinked config (dotfiles) stays a symlink */
         path = real;
+    struct stat old;
+    bool had = stat(path, &old) == 0;
 #endif
     Buf in = {0}, out = {0};
     FILE *f = fopen(path, "rb");
@@ -407,7 +459,9 @@ config_set(const char *path, const char *section, const char *key, const char *v
         } while (n == sizeof chunk);
         bool err = ferror(f) != 0;
         fclose(f);
-        if (err || in.bad || in.n > 256 * 1024) {
+        /* Text ends at a NUL below: a UTF-16 or damaged file would lose the rest. */
+        if (err || in.bad || in.n > 256 * 1024 || (in.p && memchr(in.p, 0, in.n))) {
+            LOG_ERR("cannot edit config %s: not a readable text file", path);
             free(in.p);
             return false;
         }
@@ -456,8 +510,6 @@ config_set(const char *path, const char *section, const char *key, const char *v
             const char *k = eq;
             while (k && k > t && (k[-1] == ' ' || k[-1] == '\t')) k--;
             if (eq && (size_t)(k - t) == strlen(key) && memcmp(t, key, strlen(key)) == 0) {
-                buf_line(&out, key, value, nl);
-                done = true;
                 const char *v = eq + 1;
                 while (*v == ' ' || *v == '\t') v++;
                 const char *end = array_end(v); /* may be lines below */
@@ -465,6 +517,10 @@ config_set(const char *path, const char *section, const char *key, const char *v
                     eol = strchr(end, '\n');
                     len = eol ? (size_t)(eol - p) + 1 : strlen(p);
                 }
+                size_t note_len;
+                const char *note = trailing_comment(end ? end + 1 : v, p + len, &note_len);
+                buf_line(&out, key, value, note, note_len, nl);
+                done = true;
                 insert_at = out.n;
                 p += len;
                 continue;
@@ -482,7 +538,7 @@ config_set(const char *path, const char *section, const char *key, const char *v
     if (!done && seen_section) {
         Buf merged = {0};
         buf_put(&merged, out.p ? out.p : "", insert_at);
-        buf_line(&merged, key, value, nl);
+        buf_line(&merged, key, value, NULL, 0, nl);
         buf_put(&merged, out.p ? out.p + insert_at : "", out.n - insert_at);
         free(out.p);
         out = merged;
@@ -493,7 +549,7 @@ config_set(const char *path, const char *section, const char *key, const char *v
         buf_put(&out, section, strlen(section));
         buf_put(&out, "]", 1);
         buf_put(&out, nl, nl_len);
-        buf_line(&out, key, value, nl);
+        buf_line(&out, key, value, NULL, 0, nl);
     }
     free(in.p);
     if (out.bad) {
@@ -505,8 +561,16 @@ config_set(const char *path, const char *section, const char *key, const char *v
     int tn = snprintf(tmp, sizeof tmp, "%s.tmp", path);
     bool ok = tn > 0 && (size_t)tn < sizeof tmp && make_parent_dirs(path);
     if (ok) {
+#ifndef _WIN32
+        mode_t mask = umask(077); /* nobody else may open it before fchmod */
+#endif
         f = fopen(tmp, "wb");
         ok = f != NULL;
+#ifndef _WIN32
+        umask(mask);
+        if (ok) /* may fail where modes do not exist (FAT); nothing to keep there */
+            (void)fchmod(fileno(f), had ? old.st_mode & 0777 : 0666 & ~mask);
+#endif
     }
     if (ok) {
         ok = fwrite(out.p ? out.p : "", 1, out.n, f) == out.n && fflush(f) == 0;

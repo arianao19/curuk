@@ -144,9 +144,10 @@ static void output_mode(void *data, struct wl_output *wo, uint32_t flags,
     int32_t w, int32_t h, int32_t refresh)
 {
     Output *o = data;
-    (void)wo; (void)refresh;
+    (void)wo;
     if ((flags & WL_OUTPUT_MODE_CURRENT) || !o->configured) {
         o->mode_w = w; o->mode_h = h;
+        o->refresh = refresh;
         output_update_size(o);
         o->configured = true;
     }
@@ -541,6 +542,7 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
         Output *o = calloc(1, sizeof *o);
         if (!o) return;
+        o->global = name;
         o->wl = wl_registry_bind(registry, name, &wl_output_interface, version < 2 ? version : 2);
         wl_output_add_listener(o->wl, &output_listener, o);
         o->next = g_outputs;
@@ -567,8 +569,28 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
     }
 }
 
+/* An unplugged monitor. A pointer still mapped to it crashed Sway on the next
+   click, and a stale output kept the portal route refusing. */
 static void registry_remove(void *data, struct wl_registry *r, uint32_t name)
-{ (void)data; (void)r; (void)name; }
+{
+    (void)data; (void)r;
+    Output **at = &g_outputs;
+    while (*at && (*at)->global != name) at = &(*at)->next;
+    Output *o = *at;
+    if (!o) return;
+    if (g_overlay.output == o) {
+        panel_close();
+        overlay_destroy(); /* the panel may not be open yet */
+    }
+    if (pointer_output == o) {
+        zwlr_virtual_pointer_v1_destroy(g_vptr);
+        g_vptr = NULL;
+        pointer_output = NULL;
+    }
+    *at = o->next;
+    if (g_active_output == o) g_active_output = g_outputs;
+    output_destroy(o);
+}
 
 static const struct wl_registry_listener registry_listener = {
     .global = registry_global, .global_remove = registry_remove,
@@ -1025,7 +1047,7 @@ static void wl_mouse_scroll(double dx, double dy)
         (void)portal_scroll(g_portal, dx, g_layer_shell ? -dy : dy);
         return;
     }
-    if (!g_vptr) return;
+    if (!g_vptr && !map_pointer(pick_output())) return; /* its monitor was unplugged */
     uint32_t t = now_ms();
     if (dy != 0.0)
         zwlr_virtual_pointer_v1_axis(g_vptr, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
@@ -1088,7 +1110,7 @@ static void wl_panel_acquire(void)
     }
     if (!ok) {
         panel_active = false;
-        LOG_WARN("Wayland overlay unavailable on output %dx%d", o->w, o->h);
+        LOG_WARN("Wayland overlay unavailable"); /* the output itself may be gone */
         panel_close();
         return;
     }
@@ -1102,13 +1124,15 @@ static void wl_panel_release(void)
     overlay_destroy();
 }
 
-#define FRAME_MS 8
 static bool animating;
-static uint32_t frame_at;
+static uint32_t frame_at, frame_ms;
 
 static void wl_panel_animate(bool on)
 {
+    int32_t hz = g_active_output ? g_active_output->refresh / 1000 : 0;
     animating = on;
+    /* One less than the refresh interval: drawing and poll() add about 1 ms. */
+    frame_ms = hz > 100 && hz <= 500 ? 1000u / (uint32_t)hz - 1 : 8;
     frame_at = now_ms();
 }
 
@@ -1116,12 +1140,12 @@ static void wl_panel_animate(bool on)
 static int glide_step(void)
 {
     uint32_t now = now_ms(), dt = now - frame_at;
-    if (animating && dt >= FRAME_MS) {
+    if (animating && dt >= frame_ms) {
         frame_at = now;
         panel_tick(dt / 1000.0);
         dt = 0;
     }
-    return animating ? (int)(FRAME_MS - dt) : -1;
+    return animating ? (int)(frame_ms - dt) : -1;
 }
 
 static void wl_panel_draw(Rect rect) { (void)rect; if (panel_active) overlay_redraw_internal(); }
@@ -1155,6 +1179,10 @@ hash_output(const Output *o)
 
 static bool wl_panel_scope(CurukScope *scope)
 {
+    /* The session is over once the user stops it or the monitors change. Opening
+       the grid is the user's own act, so it may ask for consent again. */
+    if (g_portal && g_mode != MODE_PANEL && !portal_input_ready())
+        portal_start(g_portal);
     Output *o = pick_output();
     if (!o || !o->configured || !scope) return false;
     memset(scope, 0, sizeof *scope);

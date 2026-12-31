@@ -60,7 +60,6 @@ static bool open_held, close_on_release;
 static KeyCode dismiss_code; /* Esc still down: keep its repeats out of the app */
 
 static void x11_mouse_position(Point *p);
-static void x11_screen_bounds(Point at, Rect *r);
 
 static int
 x_error_default(Display *d, XErrorEvent *ev)
@@ -130,32 +129,35 @@ static void x11_text(double x, double y, const char *text, uint32_t a, double si
     cairo_show_text(cr, text);
 }
 
-static Visual *argb_visual(Colormap *cmap_out)
+/* DisplayWidth() keeps the size from connect time; screens change size later. */
+static void root_size(int *w, int *h)
 {
-    XVisualInfo vinfo;
-    if (XMatchVisualInfo(dpy, screen, 32, TrueColor, &vinfo)) {
-        *cmap_out = XCreateColormap(dpy, root, vinfo.visual, AllocNone);
-        return vinfo.visual;
-    }
-    *cmap_out = DefaultColormap(dpy, screen);
-    return DefaultVisual(dpy, screen);
+    Window r;
+    int x, y;
+    unsigned rw = 0, rh = 0, border, depth;
+    XGetGeometry(dpy, root, &r, &x, &y, &rw, &rh, &border, &depth);
+    *w = (int)rw;
+    *h = (int)rh;
 }
+
+static bool argb; /* the overlay has an alpha channel */
 
 static void overlay_create(void)
 {
-    Colormap cmap;
-    Visual *vis = argb_visual(&cmap);
-    width = DisplayWidth(dpy, screen);
-    height = DisplayHeight(dpy, screen);
+    XVisualInfo info;
+    argb = XMatchVisualInfo(dpy, screen, 32, TrueColor, &info) != 0;
+    Visual *vis = argb ? info.visual : DefaultVisual(dpy, screen);
+    int depth = argb ? 32 : DefaultDepth(dpy, screen);
+    root_size(&width, &height);
     XSetWindowAttributes attrs;
-    attrs.colormap = cmap;
+    attrs.colormap = argb ? XCreateColormap(dpy, root, vis, AllocNone) : DefaultColormap(dpy, screen);
     attrs.border_pixel = 0;
     attrs.background_pixel = 0;
     attrs.override_redirect = True;
     attrs.event_mask = ExposureMask;
     unsigned long mask = CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask;
     overlay = XCreateWindow(dpy, root, 0, 0, (unsigned)width, (unsigned)height,
-                            0, 32, InputOutput, vis, mask, &attrs);
+                            0, depth, InputOutput, vis, mask, &attrs);
     Atom state = XInternAtom(dpy, "_NET_WM_STATE", False);
     Atom above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
     Atom type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
@@ -233,13 +235,26 @@ static void x11_panel_release(void)
     grabbed = false;
 }
 
+/* The resolution or the monitors may have changed since the last open. */
+static void overlay_fit(void)
+{
+    int w, h;
+    root_size(&w, &h);
+    if (w == width && h == height) return;
+    width = w;
+    height = h;
+    XResizeWindow(dpy, overlay, (unsigned)w, (unsigned)h);
+    cairo_xlib_surface_set_size(surface, w, h);
+}
+
 static void x11_panel_show(Rect bounds)
 {
     panel_screen = bounds;
-    if (!overlay) overlay_create();
+    if (overlay) overlay_fit();
+    else overlay_create();
     char cm[32];
     snprintf(cm, sizeof cm, "_NET_WM_CM_S%d", screen);
-    composited = XGetSelectionOwner(dpy, XInternAtom(dpy, cm, False)) != None;
+    composited = argb && XGetSelectionOwner(dpy, XInternAtom(dpy, cm, False)) != None;
     if (composited)
         XShapeCombineMask(dpy, overlay, ShapeBounding, 0, 0, None, ShapeSet);
     XMapRaised(dpy, overlay);
@@ -260,7 +275,9 @@ static void x11_panel_draw(Rect rect)
     overlay_draw(false);
 }
 
-#define FRAME_MS 8
+/* shortcut: about 200 frames a second when the server draws one within 2 ms, else
+   about 110. Ask libXrandr for the refresh rate if faster displays need more. */
+static int frame_ms = 8;
 static bool animating;
 static double frame_at; /* ms */
 
@@ -281,44 +298,19 @@ static void x11_panel_animate(bool on)
 static int glide_step(void)
 {
     double now = now_ms(), dt = now - frame_at;
-    if (animating && dt >= FRAME_MS) {
+    if (animating && dt >= frame_ms) {
         frame_at = now;
         panel_tick(dt / 1000);
         XSync(dpy, False); /* a slow server must not queue frames past the release */
+        frame_ms = now_ms() - now < 2 ? 4 : 8;
         dt = 0;
     }
-    return animating ? (int)ceil(FRAME_MS - dt) : -1;
+    return animating ? (int)ceil(frame_ms - dt) : -1;
 }
 
 static bool x11_panel_frontmost(void)
 {
     return grabbed;
-}
-
-static void x11_screen_bounds(Point at, Rect *r)
-{
-    if (!r) return;
-    if (XineramaIsActive(dpy)) {
-        int count = 0;
-        XineramaScreenInfo *screens = XineramaQueryScreens(dpy, &count);
-        if (screens && count > 0) {
-            int pick = 0;
-            double best = -1;
-            for (int i = 0; i < count; i++) {
-                double x0 = screens[i].x_org, x1 = x0 + screens[i].width;
-                double y0 = screens[i].y_org, y1 = y0 + screens[i].height;
-                double dx = at.x < x0 ? x0 - at.x : at.x >= x1 ? at.x - x1 + 1 : 0;
-                double dy = at.y < y0 ? y0 - at.y : at.y >= y1 ? at.y - y1 + 1 : 0;
-                if (best < 0 || dx * dx + dy * dy < best) { best = dx * dx + dy * dy; pick = i; }
-            }
-            *r = (Rect){ screens[pick].x_org, screens[pick].y_org,
-                         screens[pick].width, screens[pick].height };
-            XFree(screens);
-            return;
-        }
-        if (screens) XFree(screens);
-    }
-    *r = (Rect){ 0, 0, DisplayWidth(dpy, screen), DisplayHeight(dpy, screen) };
 }
 
 static int x11_screens(Rect *out, int max)
@@ -329,6 +321,18 @@ static int x11_screens(Rect *out, int max)
         out[n] = (Rect){ heads[n].x_org, heads[n].y_org, heads[n].width, heads[n].height };
     if (heads) XFree(heads);
     return n;
+}
+
+static void x11_screen_bounds(Point at, Rect *r)
+{
+    Rect all[CURUK_SCREENS_MAX];
+    int n = x11_screens(all, CURUK_SCREENS_MAX), w, h;
+    if (n > 0) {
+        *r = nearest_screen(all, n, at);
+        return;
+    }
+    root_size(&w, &h);
+    *r = (Rect){ 0, 0, w, h };
 }
 
 static void x11_mouse_move(double x, double y)
@@ -567,6 +571,7 @@ static bool x11_panel_scope(CurukScope *scope)
     XkbStateRec state = {0};
     XkbGetState(dpy, XkbUseCoreKbd, &state);
     label_group = state.group;
+    if (!g_cfg.excluded_count) return true;
     Atom active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", True);
     Window window = None;
     if (active != None) {
@@ -584,7 +589,7 @@ static bool x11_panel_scope(CurukScope *scope)
         int revert;
         XGetInputFocus(dpy, &window, &revert);
         if (window == PointerRoot || window == None || window == root)
-            return false;
+            return true;
     }
     XClassHint hint = {0};
     if (!XGetClassHint(dpy, window, &hint)) {
@@ -600,39 +605,9 @@ static bool x11_panel_scope(CurukScope *scope)
             window = parent;
         }
     }
-    const char *name = hint.res_class ? hint.res_class : hint.res_name;
-    scope->excluded = config_is_excluded_app(&g_cfg, name);
-    int n = name && !scope->excluded
-        ? snprintf(scope->app, sizeof scope->app, "x11:%s", name) : -1;
+    scope->excluded = config_is_excluded_app(&g_cfg, hint.res_class ? hint.res_class : hint.res_name);
     if (hint.res_name) XFree(hint.res_name);
     if (hint.res_class) XFree(hint.res_class);
-    if (n <= 0 || (size_t)n >= sizeof scope->app)
-        return false;
-    XWindowAttributes attrs;
-    int x = 0, y = 0;
-    Window child;
-    if (!XGetWindowAttributes(dpy, window, &attrs) || attrs.map_state != IsViewable ||
-        !XTranslateCoordinates(dpy, window, root, 0, 0, &x, &y, &child))
-        return false;
-    scope->x = x;
-    scope->y = y;
-    scope->w = attrs.width;
-    scope->h = attrs.height;
-    scope->identity = window;
-    scope->pid = 0;
-    Atom pid_atom = XInternAtom(dpy, "_NET_WM_PID", True);
-    if (pid_atom != None) {
-        Atom actual;
-        int format;
-        unsigned long count, remaining;
-        unsigned char *value = NULL;
-        if (XGetWindowProperty(dpy, window, pid_atom, 0, 1, False, XA_CARDINAL,
-                               &actual, &format, &count, &remaining, &value) == Success &&
-            format == 32 && count == 1 && value)
-            scope->pid = (unsigned long)*(unsigned long *)value;
-        if (value) XFree(value);
-    }
-    /* _NET_WM_PID is optional: pid 0 is accepted with the stable window id. */
     return true;
 }
 

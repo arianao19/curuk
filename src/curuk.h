@@ -37,6 +37,7 @@ typedef struct {
     int scroll_step;
     bool tray;   /* tray / menu bar icon when the backend has one */
     bool notify; /* desktop notifications for events that block use */
+    bool broken; /* the file did not load, so excluded_apps may be incomplete */
 } Config;
 
 #define CURUK_SCREENS_MAX 16
@@ -44,8 +45,7 @@ typedef struct {
 /*
  * What the grid covers: a display or, on Wayland, the chosen output. Re-read
  * before every action; every field must match for the scope to still be valid.
- * Desktop backends report the focused window, which only feeds `excluded`:
- * they set it even when they return false.
+ * Desktop backends fill in `excluded` only; the core knows the display.
  */
 typedef struct {
     char app[CURUK_APP_MAX];
